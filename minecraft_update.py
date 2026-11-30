@@ -348,6 +348,122 @@ def set_beta(manifest_path, manifest, name, enabled):
     print(f"{matches[0]['name']}: beta releases {'enabled' if enabled else 'disabled'}")
 
 
+def selected_jar(version, kind):
+    jars = [f for f in version.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
+    preferred = [f for f in jars if kind == "paper" and re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
+    selected = preferred or [f for f in jars if f.get("primary")] or jars
+    if len(selected) != 1:
+        raise ValueError("Release has ambiguous JAR artifacts; select manually")
+    safe_name(selected[0]["filename"])
+    return selected[0]
+
+
+def new_transaction(root, manifest, state):
+    tx = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    backup = root / ".minecraft-update" / "backups" / tx
+    backup.mkdir(parents=True)
+    atomic_json(backup / "before.json", {"manifest":manifest,"state":state})
+    return tx, backup
+
+
+def add_extension(manifest_path, manifest, state, project, allow_beta=False, held=False):
+    root = Path(manifest["server_dir"])
+    kind = server_type(manifest)
+    extension = extension_dir(manifest)
+    identity = request(f"{BASE}/project/{urllib.parse.quote(project, safe='')}")
+    project_id = identity["id"]
+    name = identity["title"]
+    if any(p.get("project") == project_id for p in manifest["plugins"]):
+        raise ValueError(f"Project {name} is already in the manifest")
+    if identity.get("project_type") not in ("mod", "plugin"):
+        raise ValueError(f"Modrinth project {name} is not a mod/plugin")
+    release_query = {"project":project_id, "allow_beta":allow_beta}
+    versions = candidates(release_query, manifest["minecraft_version"], kind)
+    if not versions:
+        raise ValueError(f"No qualifying {kind} {manifest['minecraft_version']} release for {name}")
+    version = versions[0]
+    installed_projects = {p.get("project") for p in manifest["plugins"]}
+    missing = [d["project_id"] for d in version.get("dependencies", []) if d.get("dependency_type") == "required" and d.get("project_id") and d["project_id"] not in installed_projects]
+    if missing:
+        raise ValueError(f"Required Modrinth dependencies not installed/tracked: {', '.join(missing)}. Add those first")
+    item = selected_jar(version, kind)
+    filename = item["filename"]
+    path = root / extension / filename
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"Destination already exists: {path}")
+    hashes = item.get("hashes", {})
+    algo = "sha512" if hashes.get("sha512") else "sha256"
+    if not hashes.get(algo):
+        raise ValueError("Release has no trustworthy downloadable checksum")
+    tx, backup = new_transaction(root, manifest, state)
+    stage = root / ".minecraft-update" / "staging" / tx
+    stage.mkdir(parents=True)
+    journal = {"id":tx, "status":"preparing", "changes":[]}
+    try:
+        staged = stage / filename
+        fetch_file(item["url"], staged, hashes[algo], algo)
+        digest = sha256(staged)
+        journal["changes"] = [{"kind":"add", "name":name,"new":filename,"directory":extension,"after_sha256":digest}]
+        atomic_json(backup / "journal.json", journal)
+        print(f"ADD {name} {version['version_number']} -> {path}\nSHA-256: {digest}\nNo automatic restart or dependency installation")
+        if input("Type ADD to install and register: ") != "ADD":
+            print("Canceled; no installed files changed")
+            return
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"Destination created during download: {path}")
+        journal["status"] = "applying"
+        atomic_json(backup / "journal.json", journal)
+        os.replace(staged, path)
+        manifest["plugins"].append({"name":name,"project":project_id,"installed":filename,"policy":"hold" if held else "managed","allow_beta":allow_beta})
+        state.setdefault("plugins", {})[name] = {"sha256":digest,"version_id":version["id"],"version":version["version_number"],"file":filename}
+        state.setdefault("history", []).append(tx)
+        save_manifest(manifest_path, manifest)
+        atomic_json(state_path(root), state)
+        journal["status"] = "complete"
+        atomic_json(backup / "journal.json", journal)
+        print(f"Installed {name}; restart Minecraft manually when ready. Rollback ID: {tx}")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def remove_extension(manifest_path, manifest, state, name):
+    root = Path(manifest["server_dir"])
+    extension = extension_dir(manifest)
+    matches = [p for p in manifest["plugins"] if p["name"].casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"Unknown or ambiguous extension: {name}")
+    plugin = matches[0]
+    filename = safe_name(plugin["installed"])
+    path = root / extension / filename
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Expected installed JAR missing or symlink: {path}")
+    tx, backup = new_transaction(root, manifest, state)
+    digest = sha256(path)
+    backup_file = "removed-" + filename
+    shutil.copy2(path, backup / backup_file)
+    if sha256(backup / backup_file) != digest:
+        raise ValueError("Removal backup checksum mismatch")
+    journal = {"id":tx,"status":"preparing","changes":[{"kind":"remove","name":plugin["name"],"old":filename,"backup":backup_file,"directory":extension,"before_sha256":digest}]}
+    atomic_json(backup / "journal.json", journal)
+    print(f"REMOVE {plugin['name']} ({filename})\nJAR backup: {backup}\nWorlds and extension configuration/data remain untouched")
+    if input("Type REMOVE to archive this JAR and unregister it: ") != "REMOVE":
+        print("Canceled; installed files unchanged")
+        return
+    if sha256(path) != digest:
+        raise ValueError("Installed JAR changed while preparing removal")
+    journal["status"] = "applying"
+    atomic_json(backup / "journal.json", journal)
+    path.unlink()
+    manifest["plugins"].remove(plugin)
+    state.setdefault("plugins", {}).pop(plugin["name"], None)
+    state.setdefault("history", []).append(tx)
+    save_manifest(manifest_path, manifest)
+    atomic_json(state_path(root), state)
+    journal["status"] = "complete"
+    atomic_json(backup / "journal.json", journal)
+    print(f"Removed {plugin['name']}; restart manually. Rollback ID: {tx}")
+
+
 def upgrade(manifest_path, manifest, state, entries):
     root = Path(manifest["server_dir"])
     extension = extension_dir(manifest)
@@ -442,6 +558,18 @@ def rollback(manifest_path, manifest, state, tx):
         raise ValueError("Transaction never began applying")
     # Refuse rollback if any current target has been subsequently changed.
     for c in journal["changes"]:
+        if c["kind"] == "add":
+            installed = root / c["directory"] / c["new"]
+            if installed.exists() and sha256(installed) != c["after_sha256"]:
+                raise ValueError(f"Added JAR modified since transaction: {installed}")
+            continue
+        if c["kind"] == "remove":
+            prior = root / c["directory"] / c["old"]
+            if prior.exists() or prior.is_symlink():
+                raise ValueError(f"Cannot restore removed JAR; path occupied: {prior}")
+            if sha256(b / c["backup"]) != c["before_sha256"]:
+                raise ValueError("Archived removed JAR checksum mismatch")
+            continue
         base = root if c["kind"] in ("paper", "fabric") else root / c.get("directory", "plugins")
         current = base / c["new"]
         if current.exists() and sha256(current) != c["after_sha256"]:
@@ -456,6 +584,12 @@ def rollback(manifest_path, manifest, state, tx):
         print("Canceled")
         return
     for c in reversed(journal["changes"]):
+        if c["kind"] == "add":
+            (root / c["directory"] / c["new"]).unlink(missing_ok=True)
+            continue
+        if c["kind"] == "remove":
+            shutil.copy2(b / c["backup"], root / c["directory"] / c["old"])
+            continue
         base = root if c["kind"] in ("paper", "fabric") else root / c.get("directory", "plugins")
         prior = base / c["old"]
         if c["old"] == c["new"]:
@@ -486,6 +620,8 @@ def main():
                 "  minecraft-update hold Geyser       Prevent Geyser upgrades\n"
                 "  minecraft-update unhold Geyser     Permit Geyser upgrades\n"
                 "  minecraft-update beta Geyser on   Permit beta builds for Geyser\n"
+                "  minecraft-update add sodium       Install a compatible Modrinth mod\n"
+                "  minecraft-update remove Sodium    Archive its JAR and unregister it\n"
                 "  minecraft-update history          Show prior transactions\n"
                 "  minecraft-update rollback         Restore most recent completed upgrade\n"
                 "  minecraft-update help hold        Details for one command\n"
@@ -503,6 +639,8 @@ def main():
         "hold":"Prevent installation of updates for a named plugin",
         "unhold":"Allow installation of updates for a named plugin",
         "beta":"Allow or disallow beta builds for a named plugin",
+        "add":"Install and register a compatible mod/plugin from Modrinth",
+        "remove":"Archive and unregister an installed mod/plugin (preserve data)",
         "rollback":"Restore files and configuration from an upgrade transaction",
     }
     for command, description in descriptions.items():
@@ -512,6 +650,11 @@ def main():
     beta = commands["beta"]
     beta.add_argument("plugin")
     beta.add_argument("mode", choices=("on", "off"))
+    add = commands["add"]
+    add.add_argument("project", help="Modrinth project slug or ID")
+    add.add_argument("--beta", action="store_true", help="Allow beta versions for this project")
+    add.add_argument("--hold", action="store_true", help="Start newly installed project on hold")
+    commands["remove"].add_argument("name", help="Installed name from 'list' (quote names containing spaces)")
     rb = commands["rollback"]
     rb.add_argument("transaction", nargs="?", help="Transaction ID (default: most recent complete)")
     helper = sub.add_parser("help", help="Show general help or help for one command")
@@ -537,6 +680,10 @@ def main():
             set_hold(manifest_path, manifest, a.plugin, a.command == "hold")
         elif a.command == "beta":
             set_beta(manifest_path, manifest, a.plugin, a.mode == "on")
+        elif a.command == "add":
+            add_extension(manifest_path, manifest, state, a.project, a.beta, a.hold)
+        elif a.command == "remove":
+            remove_extension(manifest_path, manifest, state, a.name)
         elif a.command == "list":
             print(f"{server_type(manifest).title()} {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
             for item in manifest["plugins"]:
