@@ -7,7 +7,7 @@
     {"name":"BlueMap","project":"swbUV1cr","installed":"bluemap-5.29-paper.jar"},
     {"name":"CoreProtect","project":"Lu3KuzdV","installed":"CoreProtect-CE-24.1.jar","policy":"hold","note":"Spreadsheet lists 26.2 compatibility; review before enabling."},
     {"name":"GeyserUpdater","project":"GOBGotbW","installed":"geyserupdater-spigot.jar","policy":"hold","note":"Held to avoid two update managers modifying Geyser. Not Floodgate."},
-    {"name":"Geyser","project":"wKkoqHrH","installed":"Geyser-Spigot.jar","policy":"hold","allow_beta":true,"note":"Official Geyser builds are marked beta on Modrinth. Remove GeyserUpdater and restart before unholding."},
+    {"name":"Geyser","project":"wKkoqHrH","installed":"Geyser-Spigot.jar","policy":"hold","note":"Managed by GeyserUpdater; disable that updater before switching this to managed."},
     {"name":"LuckPerms","project":"Vebnzrzj","installed":"LuckPerms-Bukkit-5.5.71.jar"},
     {"name":"Multiverse-Core","project":"3wmN97b8","installed":"multiverse-core-5.8.2.jar"},
     {"name":"Multiverse-Inventories","project":"qvdtDX3s","installed":"multiverse-inventories-5.3.6.jar"},

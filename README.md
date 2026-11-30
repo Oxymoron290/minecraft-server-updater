@@ -19,9 +19,6 @@ If `/usr/local/bin/minecraft-update` already exists, inspect it before changing 
 ```bash
 sudo editor /etc/minecraft-update/manifest.json
 sudo minecraft-update adopt
-sudo minecraft-update hold ClaimsPlus
-sudo minecraft-update unhold ClaimsPlus
-sudo minecraft-update beta Geyser on
 sudo minecraft-update check
 sudo minecraft-update upgrade
 sudo minecraft-update history
@@ -44,13 +41,13 @@ Rollback restores previous JARs and the prior manifest/state (again requiring a 
 - The manifest tracks Minecraft `26.3` and only explicit Modrinth `release` builds declaring compatibility with `26.3` and Paper/Spigot/Bukkit. It intentionally does not guess compatibility from earlier MC versions.
 - When separate Paper and Spigot artifacts are published, the updater prioritizes a Paper-labeled JAR and prefers Paper releases over newer Spigot-only releases. Spigot/Bukkit remains a fallback for plugins without dedicated Paper builds.
 - ClaimsPlus and CoreProtect start `hold` because their spreadsheet entries predate your declared 26.3 target.
-- `GeyserUpdater` and `Geyser` start `hold`. Your spreadsheet calls the updater 'floodgate', but its project ID is for the Geyser updater, **not Floodgate**. To switch Geyser management to this CLI, remove the GeyserUpdater JAR, restart Minecraft, then run `sudo minecraft-update beta Geyser on`, `sudo minecraft-update unhold Geyser`, and `sudo minecraft-update adopt`. Geyser's Modrinth releases (including version ID `oZDkECAI`) are tagged **beta**, even though they declare Paper and Minecraft 26.3 support. Only Geyser is opted into betas by default in the bundled manifest.
+- `GeyserUpdater` and `Geyser` start `hold`. Your spreadsheet calls the updater 'floodgate', but its project ID is for the Geyser updater, **not Floodgate**. If you want this CLI to manage Geyser, disable/remove GeyserUpdater first, then set Geyser's policy to `managed` and run `adopt`.
 - Plugin dependency metadata is checked for required Modrinth projects; **plugin compatibility cannot be guaranteed from metadata alone**. Check upstream changelogs, especially for coordinated Multiverse/WorldEdit/WorldGuard upgrades.
 - The manifest lists 14 plugins by their supplied Modrinth IDs. Plugins installed on disk but not listed are left alone.
 - `check` is read-only except for creation of the updater's lock directory/file. The updater doesn't update itself.
 - Running `upgrade` as root may produce root-owned JAR files; this is normally fine for read-only loading. Adjust ownership if your service account needs to manage those files.
 - This first release uses a transaction journal and backups, but a crash midway through applying multiple JARs can leave a partial update. Do not restart Minecraft after an interrupted update; inspect `history`, then rollback the `applying` transaction explicitly.
-- The updater backs up and atomically replaces JARs even if the upstream reuses the same filename (such as `Geyser-Spigot.jar`). It refuses unrelated files colliding with a *different* destination name.
+- To avoid filename collisions, upgrades refuse to overwrite an existing, different JAR with the same destination name. Prefer versioned release filenames; handle such cases manually after a backup.
 
 ## API references
 
