@@ -59,7 +59,7 @@ sudo minecraft-update history
 sudo minecraft-update rollback TRANSACTION_ID
 ```
 
-`adopt` identifies currently installed Modrinth JARs using their SHA-512 hashes and records authoritative version IDs. If Modrinth does not recognize a locally built or modified JAR, the tool does not invent an installed version. Leave it held until you replace it with a known official release. `adopt` never downloads or modifies a plugin JAR.
+`adopt` scans **active** `mods/*.jar` (Fabric) or `plugins/*.jar` (Paper), identifies JARs using Modrinth SHA-512 hashes, and records their versions. It now also **reconciles stale filenames and missing project IDs** in existing manifest entries, only when a unique match can be established. Existing project IDs are authoritative; for entries without IDs, filename-prefix matches are tried first, followed by exact normalized Modrinth project titles. Ambiguous matches are reported and skipped. It never scans disabled folders, automatically re-registers removed extensions, downloads, replaces, moves, or deletes a JAR. Files not recognized on Modrinth remain untouched. Run `sudo minecraft-update adopt`, then `sudo minecraft-update list` and `sudo minecraft-update check` after restoring an outdated manifest.
 
 `check` also queries Modrinth for plugins on **hold**. A held plugin reports whether a compatible release exists and whether the installed JAR's published hash (or a verified tracked version) matches the latest eligible release. Where the installed release is unrecognized, the report says the installed version may be untracked rather than claiming a definite upgrade. Holds **always** prevent installation, even if an update is found. `upgrade` repeats these checks but still excludes held plugins.
 

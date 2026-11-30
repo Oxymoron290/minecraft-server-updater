@@ -297,32 +297,86 @@ def state_load(root):
 def adopt(manifest, state, manifest_path=None):
     root = Path(manifest["server_dir"])
     extension = extension_dir(manifest)
-    for p in manifest["plugins"]:
-        file = root / extension / safe_name(p["installed"])
+    active = root / extension
+    params = urllib.parse.urlencode({"algorithm":"sha512"})
+    found = []
+    for file in sorted(active.glob("*.jar")):
         if not file.is_file() or file.is_symlink():
-            print(f"SKIP {p['name']}: expected JAR not found")
             continue
-        h = sha256(file)
-        params = urllib.parse.urlencode({"algorithm":"sha512"})
         digest = digest_file(file, "sha512")
         try:
             v = request(f"{BASE}/version_file/{digest}?{params}")
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                print(f"UNRECOGNIZED {p['name']}: not indexed on Modrinth; will not adopt")
+                print(f"UNRECOGNIZED FILE {file.name}: not indexed on Modrinth")
                 continue
             raise
-        if p.get("project") and v.get("project_id") != p["project"]:
-            print(f"MISMATCH {p['name']}: hash resolves to another project; will not adopt")
+        found.append({"file":file, "version":v, "sha256":sha256(file)})
+
+    # Exact installed filenames take precedence. Reconciliation may only claim
+    # one on-disk JAR for one manifest entry.
+    assigned = set()
+    recognized_by_name = {item["file"].name:item for item in found}
+    titles = {}
+
+    def normal(value):
+        return re.sub(r"[^a-z0-9]", "", value.lower())
+
+    for p in manifest["plugins"]:
+        old = safe_name(p["installed"])
+        item = recognized_by_name.get(old)
+        if item and old in assigned:
+            print(f"AMBIGUOUS {p['name']}: JAR already assigned to another entry")
             continue
+        if not item and (active / old).exists():
+            print(f"UNRECOGNIZED {p['name']}: installed JAR could not be identified; unchanged")
+            continue
+        if not item:
+            choices = []
+            for candidate in found:
+                filename = candidate["file"].name
+                if filename in assigned:
+                    continue
+                project = candidate["version"]["project_id"]
+                if p.get("project"):
+                    match = project == p["project"]
+                else:
+                    stem = normal(filename)
+                    wanted = normal(p["name"])
+                    match = bool(wanted) and stem.startswith(wanted)
+                if match:
+                    choices.append(candidate)
+            if not p.get("project") and not choices:
+                for candidate in found:
+                    if candidate["file"].name in assigned:
+                        continue
+                    project = candidate["version"]["project_id"]
+                    if project not in titles:
+                        titles[project] = request(f"{BASE}/project/{urllib.parse.quote(project)}").get("title", "")
+                    if normal(titles[project]) == normal(p["name"]):
+                        choices.append(candidate)
+            if len(choices) != 1:
+                print(f"{'AMBIGUOUS' if choices else 'SKIP'} {p['name']}: expected {old}; {len(choices)} matching active Modrinth JAR(s)")
+                continue
+            item = choices[0]
+            print(f"RECONCILED {p['name']}: {old} -> {item['file'].name}")
+            p["installed"] = item["file"].name
+        v = item["version"]
+        if p.get("project") and v.get("project_id") != p["project"]:
+            print(f"MISMATCH {p['name']}: hash resolves to another project; unchanged")
+            continue
+        assigned.add(item["file"].name)
         if not p.get("project"):
             p["project"] = v["project_id"]
             print(f"DISCOVERED {p['name']} Modrinth project {p['project']}")
-        state.setdefault("plugins", {})[p["name"]] = {"sha256":h,"version_id":v["id"],"version":v["version_number"],"file":p["installed"]}
+        state.setdefault("plugins", {})[p["name"]] = {"sha256":item["sha256"],"version_id":v["id"],"version":v["version_number"],"file":p["installed"]}
         print(f"ADOPTED {p['name']} {v['version_number']}")
-    atomic_json(state_path(root), state)
+    for item in found:
+        if item["file"].name not in assigned:
+            print(f"UNMANAGED FILE {item['file'].name}: identified but not registered; no changes made")
     if manifest_path:
         save_manifest(manifest_path, manifest)
+    atomic_json(state_path(root), state)
 
 
 def save_manifest(path, manifest):
@@ -645,7 +699,7 @@ def main():
         "check":"Check Paper and all plugins, including held plugins (no installation)",
         "upgrade":"Stage verified updates and require confirmation; never restart",
         "list":"Show installed filenames and hold policies",
-        "adopt":"Identify installed Modrinth JAR versions by hash",
+        "adopt":"Reconcile active JAR filenames and project IDs using Modrinth hashes",
         "history":"List previous upgrade transactions",
         "hold":"Prevent installation of updates for a named plugin",
         "unhold":"Allow installation of updates for a named plugin",
