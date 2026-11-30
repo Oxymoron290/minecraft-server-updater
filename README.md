@@ -19,6 +19,8 @@ If `/usr/local/bin/minecraft-update` already exists, inspect it before changing 
 ```bash
 sudo editor /etc/minecraft-update/manifest.json
 sudo minecraft-update adopt
+sudo minecraft-update help
+sudo minecraft-update help hold
 sudo minecraft-update hold ClaimsPlus
 sudo minecraft-update unhold ClaimsPlus
 sudo minecraft-update beta Geyser on

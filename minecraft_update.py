@@ -405,19 +405,48 @@ def rollback(manifest_path, manifest, state, tx):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description="Manage PaperMC and Modrinth plugin updates without automatic restarts.",
+        epilog=("Examples:\n"
+                "  minecraft-update check             Check all plugins, including holds\n"
+                "  minecraft-update upgrade           Download, verify, back up and confirm\n"
+                "  minecraft-update hold Geyser       Prevent Geyser upgrades\n"
+                "  minecraft-update unhold Geyser     Permit Geyser upgrades\n"
+                "  minecraft-update beta Geyser on   Permit beta builds for Geyser\n"
+                "  minecraft-update history          Show prior transactions\n"
+                "  minecraft-update rollback         Restore most recent completed upgrade\n"
+                "  minecraft-update help hold        Details for one command\n"
+                "Restart manually when ready: sudo systemctl restart minecraft"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--manifest", type=Path, default=Path("/etc/minecraft-update/manifest.json"))
     sub = p.add_subparsers(dest="command", required=True)
-    for command in ("check", "upgrade", "list", "adopt", "history"):
-        sub.add_parser(command)
+    commands = {}
+    descriptions = {
+        "check":"Check Paper and all plugins, including held plugins (no installation)",
+        "upgrade":"Stage verified updates and require confirmation; never restart",
+        "list":"Show installed filenames and hold policies",
+        "adopt":"Identify installed Modrinth JAR versions by hash",
+        "history":"List previous upgrade transactions",
+        "hold":"Prevent installation of updates for a named plugin",
+        "unhold":"Allow installation of updates for a named plugin",
+        "beta":"Allow or disallow beta builds for a named plugin",
+        "rollback":"Restore files and configuration from an upgrade transaction",
+    }
+    for command, description in descriptions.items():
+        commands[command] = sub.add_parser(command, help=description, description=description)
     for command in ("hold", "unhold"):
-        sub.add_parser(command).add_argument("plugin", help="Plugin name from 'list' (case-insensitive)")
-    beta = sub.add_parser("beta", help="Opt a plugin into or out of Modrinth beta builds")
+        commands[command].add_argument("plugin", help="Plugin name from 'list' (case-insensitive)")
+    beta = commands["beta"]
     beta.add_argument("plugin")
     beta.add_argument("mode", choices=("on", "off"))
-    rb = sub.add_parser("rollback")
+    rb = commands["rollback"]
     rb.add_argument("transaction", nargs="?", help="Transaction ID (default: most recent complete)")
+    helper = sub.add_parser("help", help="Show general help or help for one command")
+    helper.add_argument("topic", nargs="?", choices=sorted(commands), help="Command to explain")
     a = p.parse_args()
+    if a.command == "help":
+        (commands[a.topic] if a.topic else p).print_help()
+        return
     manifest_path = a.manifest.resolve()
     manifest = json.loads(manifest_path.read_text())
     root = Path(manifest["server_dir"]).resolve()
