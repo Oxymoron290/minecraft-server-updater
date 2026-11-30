@@ -424,10 +424,71 @@ def new_transaction(root, manifest, state):
     return tx, backup
 
 
+def normalize_project_reference(value):
+    if value.startswith(("https://", "http://")):
+        parsed = urllib.parse.urlparse(value)
+        if parsed.scheme != "https" or parsed.hostname not in ("modrinth.com", "www.modrinth.com"):
+            raise ValueError("Expected a HTTPS Modrinth project URL")
+        parts = [urllib.parse.unquote(part) for part in parsed.path.strip("/").split("/")]
+        if len(parts) != 2 or parts[0] not in ("mod", "plugin", "project"):
+            raise ValueError("Expected a Modrinth project permalink, e.g. https://modrinth.com/mod/fabric-api")
+        value = parts[1]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("Expected a Modrinth project ID, slug, or project permalink")
+    return value
+
+
+def disabled_inventory(manifest):
+    """Read-only disabled inventory, enriched by historical remove transactions."""
+    root = Path(manifest["server_dir"])
+    directory = extension_dir(manifest)
+    disabled_dir = root / (directory + "-disabled")
+    if not disabled_dir.is_dir():
+        return []
+    records = {}
+    backup_dir = root / ".minecraft-update" / "backups"
+    if backup_dir.exists():
+        for journal_path in sorted(backup_dir.glob("*/journal.json"), reverse=True):
+            try:
+                journal = json.loads(journal_path.read_text())
+                before = json.loads((journal_path.parent / "before.json").read_text())
+            except (ValueError, OSError, KeyError):
+                continue
+            if journal.get("status") not in ("complete", "applying"):
+                continue
+            for change in journal.get("changes", []):
+                if change.get("kind") != "remove" or change.get("directory") != directory:
+                    continue
+                filename = change.get("old")
+                if filename in records:
+                    continue
+                match = next((p for p in before.get("manifest", {}).get("plugins", []) if p.get("installed") == filename), None)
+                if match:
+                    records[filename] = {"entry":match,"sha256":change.get("before_sha256")}
+    active = manifest["plugins"]
+    entries = []
+    for path in sorted(disabled_dir.glob("*.jar")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        record = records.get(path.name)
+        entry = record["entry"] if record else None
+        project_id = entry.get("project") if entry else None
+        if project_id and any(p.get("project") == project_id for p in active):
+            continue
+        # Also suppress unmanaged old versions that clearly belong to an active project.
+        simple = lambda val: re.sub(r"[^a-z0-9]", "", val.lower())
+        if not project_id and any(simple(path.name).startswith(simple(p["name"])) for p in active if p.get("name")):
+            continue
+        entries.append({"path":path,"entry":entry,"name":entry["name"] if entry else path.stem,
+                        "sha256":record.get("sha256") if record else None})
+    return entries
+
+
 def add_extension(manifest_path, manifest, state, project, allow_beta=False, held=False):
     root = Path(manifest["server_dir"])
     kind = server_type(manifest)
     extension = extension_dir(manifest)
+    project = normalize_project_reference(project)
     identity = request(f"{BASE}/project/{urllib.parse.quote(project, safe='')}")
     project_id = identity["id"]
     name = identity["title"]
@@ -525,6 +586,65 @@ def remove_extension(manifest_path, manifest, state, name):
     print(f"Disabled {plugin['name']} in {disabled_dir_name}; restart manually. Rollback ID: {tx}")
 
 
+def enable_extension(manifest_path, manifest, state, requested):
+    root = Path(manifest["server_dir"])
+    directory = extension_dir(manifest)
+    options = [x for x in disabled_inventory(manifest)
+               if x["name"].casefold() == requested.casefold() or x["path"].name.casefold() == requested.casefold()]
+    if len(options) != 1:
+        raise ValueError(f"Expected one eligible disabled mod/plugin named {requested!r}; found {len(options)}. Run 'list'")
+    option = options[0]
+    source = option["path"]
+    filename = safe_name(source.name)
+    destination = root / directory / filename
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Active destination already exists: {destination}")
+    digest = sha256(source)
+    if option["sha256"] and option["sha256"] != digest:
+        raise ValueError("Disabled JAR changed since its removal; refusing to re-enable")
+    query = urllib.parse.urlencode({"algorithm":"sha512"})
+    try:
+        version = request(f"{BASE}/version_file/{digest_file(source, 'sha512')}?{query}")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise ValueError("Disabled JAR is not recognized by Modrinth; cannot safely register it") from error
+        raise
+    project_id = version["project_id"]
+    if any(p.get("project") == project_id for p in manifest["plugins"]):
+        raise ValueError("A version of this project is already active; refusing duplicate installation")
+    entry = dict(option["entry"]) if option["entry"] else None
+    if entry and entry.get("project") and entry["project"] != project_id:
+        raise ValueError("Disabled JAR's project ID conflicts with its removal record")
+    if entry is None:
+        project = request(f"{BASE}/project/{urllib.parse.quote(project_id)}")
+        entry = {"name":project["title"], "project":project_id,"installed":filename,"policy":"managed"}
+    entry["project"] = project_id
+    entry["installed"] = filename
+    tx, backup = new_transaction(root, manifest, state)
+    change = {"kind":"enable","name":entry["name"],"file":filename,"directory":directory,
+              "disabled_directory":directory + "-disabled","sha256":digest}
+    journal = {"id":tx,"status":"preparing","changes":[change]}
+    atomic_json(backup / "journal.json", journal)
+    print(f"ENABLE {entry['name']} {version['version_number']}\n{source} -> {destination}\nSHA-256: {digest}")
+    if input("Type ENABLE to restore this JAR and register it: ") != "ENABLE":
+        print("Canceled; no installed files changed")
+        return
+    if sha256(source) != digest or destination.exists() or destination.is_symlink():
+        raise ValueError("Files changed during confirmation; refusing enable")
+    journal["status"] = "applying"
+    atomic_json(backup / "journal.json", journal)
+    os.replace(source, destination)
+    manifest["plugins"].append(entry)
+    state.setdefault("plugins", {})[entry["name"]] = {"file":filename,"sha256":digest,
+        "version_id":version["id"],"version":version["version_number"]}
+    state.setdefault("history", []).append(tx)
+    save_manifest(manifest_path, manifest)
+    atomic_json(state_path(root), state)
+    journal["status"] = "complete"
+    atomic_json(backup / "journal.json", journal)
+    print(f"Enabled {entry['name']}; restart Minecraft manually. Rollback ID: {tx}")
+
+
 def upgrade(manifest_path, manifest, state, entries):
     root = Path(manifest["server_dir"])
     extension = extension_dir(manifest)
@@ -619,6 +739,14 @@ def rollback(manifest_path, manifest, state, tx):
         raise ValueError("Transaction never began applying")
     # Refuse rollback if any current target has been subsequently changed.
     for c in journal["changes"]:
+        if c["kind"] == "enable":
+            active = root / c["directory"] / c["file"]
+            disabled = root / c["disabled_directory"] / c["file"]
+            if not active.is_file() or active.is_symlink() or sha256(active) != c["sha256"]:
+                raise ValueError(f"Enabled JAR missing or modified: {active}")
+            if disabled.exists() or disabled.is_symlink():
+                raise ValueError(f"Disabled destination occupied: {disabled}")
+            continue
         if c["kind"] == "add":
             installed = root / c["directory"] / c["new"]
             if installed.exists() and sha256(installed) != c["after_sha256"]:
@@ -646,6 +774,9 @@ def rollback(manifest_path, manifest, state, tx):
         print("Canceled")
         return
     for c in reversed(journal["changes"]):
+        if c["kind"] == "enable":
+            os.replace(root / c["directory"] / c["file"], root / c["disabled_directory"] / c["file"])
+            continue
         if c["kind"] == "add":
             (root / c["directory"] / c["new"]).unlink(missing_ok=True)
             continue
@@ -685,7 +816,9 @@ def main():
                 "  minecraft-update hold Geyser       Prevent Geyser upgrades\n"
                 "  minecraft-update unhold Geyser     Permit Geyser upgrades\n"
                 "  minecraft-update beta Geyser on   Permit beta builds for Geyser\n"
-                "  minecraft-update add sodium       Install a compatible Modrinth mod\n"
+                "  minecraft-update install P7dR8mSH   Install by Modrinth project ID\n"
+                "  minecraft-update install https://modrinth.com/mod/fabric-api\n"
+                "  minecraft-update enable LevelZ    Restore a disabled JAR\n"
                 "  minecraft-update remove Sodium    Move its JAR to mods-disabled/\n"
                 "  minecraft-update history          Show prior transactions\n"
                 "  minecraft-update rollback         Restore most recent completed upgrade\n"
@@ -698,13 +831,15 @@ def main():
     descriptions = {
         "check":"Check Paper and all plugins, including held plugins (no installation)",
         "upgrade":"Stage verified updates and require confirmation; never restart",
-        "list":"Show installed filenames and hold policies",
+        "list":"Show active and eligible disabled JARs (hide old duplicates)",
         "adopt":"Reconcile active JAR filenames and project IDs using Modrinth hashes",
         "history":"List previous upgrade transactions",
         "hold":"Prevent installation of updates for a named plugin",
         "unhold":"Allow installation of updates for a named plugin",
         "beta":"Allow or disallow beta builds for a named plugin",
-        "add":"Install and register a compatible mod/plugin from Modrinth",
+        "add":"Alias for install (Modrinth ID, slug, or project URL)",
+        "install":"Install and register a mod/plugin from Modrinth ID, slug, or URL",
+        "enable":"Restore a disabled mod/plugin JAR and register it",
         "remove":"Disable an installed mod/plugin by moving its JAR (preserve data)",
         "rollback":"Restore files and configuration from an upgrade transaction",
     }
@@ -715,11 +850,13 @@ def main():
     beta = commands["beta"]
     beta.add_argument("plugin")
     beta.add_argument("mode", choices=("on", "off"))
-    add = commands["add"]
-    add.add_argument("project", help="Modrinth project slug or ID")
-    add.add_argument("--beta", action="store_true", help="Allow beta versions for this project")
-    add.add_argument("--hold", action="store_true", help="Start newly installed project on hold")
+    for name in ("add", "install"):
+        installer = commands[name]
+        installer.add_argument("project", help="Modrinth project ID, slug, or HTTPS project permalink")
+        installer.add_argument("--beta", action="store_true", help="Allow beta versions for this project")
+        installer.add_argument("--hold", action="store_true", help="Start newly installed project on hold")
     commands["remove"].add_argument("name", help="Installed name from 'list' (quote names containing spaces)")
+    commands["enable"].add_argument("name", help="Disabled name or exact JAR filename shown by 'list'")
     rb = commands["rollback"]
     rb.add_argument("transaction", nargs="?", help="Transaction ID (default: most recent complete)")
     helper = sub.add_parser("help", help="Show general help or help for one command")
@@ -745,14 +882,18 @@ def main():
             set_hold(manifest_path, manifest, a.plugin, a.command == "hold")
         elif a.command == "beta":
             set_beta(manifest_path, manifest, a.plugin, a.mode == "on")
-        elif a.command == "add":
+        elif a.command in ("add", "install"):
             add_extension(manifest_path, manifest, state, a.project, a.beta, a.hold)
         elif a.command == "remove":
             remove_extension(manifest_path, manifest, state, a.name)
+        elif a.command == "enable":
+            enable_extension(manifest_path, manifest, state, a.name)
         elif a.command == "list":
             print(f"{server_type(manifest).title()} {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
             for item in manifest["plugins"]:
                 print(f"{item['name']:<26} {item['installed']:<40} {item.get('policy','managed')}")
+            for item in disabled_inventory(manifest):
+                print(f"{item['name']:<26} {item['path'].name:<40} disabled")
         elif a.command == "history":
             for b in sorted((lockdir / "backups").glob("*/journal.json")) if (lockdir / "backups").exists() else []:
                 j = json.loads(b.read_text())

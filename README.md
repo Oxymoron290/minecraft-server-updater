@@ -48,6 +48,9 @@ sudo minecraft-update adopt
 sudo minecraft-update help
 sudo minecraft-update help hold
 sudo minecraft-update add sodium
+sudo minecraft-update install P7dR8mSH
+sudo minecraft-update install https://modrinth.com/mod/fabric-api
+sudo minecraft-update enable LevelZ
 sudo minecraft-update add geyser --beta --hold
 sudo minecraft-update remove Sodium
 sudo minecraft-update hold ClaimsPlus
@@ -68,6 +71,10 @@ sudo minecraft-update rollback TRANSACTION_ID
 `add PROJECT` accepts a Modrinth project slug or ID, resolves the most recent eligible release for the configured Minecraft version and Paper/Fabric loader, checks declared required project dependencies, downloads its JAR, verifies the published hash, and requires the literal `ADD` confirmation. It registers the new JAR in the manifest and tracked-version state. Use `--beta` to allow beta releases (e.g. Geyser), or `--hold` to register it without permitting future upgrades. Missing required dependencies must be installed separately first. It never creates or modifies mod configuration folders.
 
 `remove NAME` takes the installed name shown by `list` (case-insensitive, quote spaces). It requires the literal `REMOVE` confirmation, then **moves the JAR** to `/opt/minecraft/server/mods-disabled/` on Fabric or `/opt/minecraft/server/plugins-disabled/` on Paper, and unregisters it from the manifest/state. It refuses to overwrite an existing disabled JAR. **It does not delete mod/plugin data or configuration.** The pre-change manifest/state is backed up; `rollback TRANSACTION_ID` moves the unmodified disabled JAR back into its active folder and restores tracking. If the disabled JAR is modified or moved again, rollback refuses to overwrite it. Removal can break dependent mods; verify compatibility yourself before removing a library. Restart the Minecraft service manually after add/remove/rollback.
+
+`install PROJECT` is the preferred spelling of `add`: it accepts a Modrinth project ID (such as `P7dR8mSH`), a slug (`fabric-api`), or an HTTPS project permalink (`https://modrinth.com/mod/fabric-api`). All are resolved through the Modrinth project API, and the **canonical project ID** is recorded in the manifest. Existing `add` commands remain supported. Other installation safeguards and `--beta`/`--hold` options are unchanged.
+
+`list` now includes eligible JARs from `mods-disabled/` or `plugins-disabled/`, marked `disabled`. It uses prior removal transaction records to recover names and project IDs, and filters out old disabled versions of an already-active project. Unrecorded disabled JARs can still appear by filename. `enable NAME` accepts a listed disabled name or exact JAR filename. It confirms an unambiguous candidate, verifies its identity with Modrinth and its previous removal hash when available, asks for literal `ENABLE`, and moves the existing JAR back into the active directory. It restores or creates the manifest and version-tracking entries without downloading another copy. It never overwrites an active JAR or installs a second version of an already-managed project. `enable` is journaled and reversible via `rollback`. Restart Minecraft manually after enabling.
 
 The `upgrade` command downloads and verifies all proposed updates **before** requesting that you type `UPGRADE`. It backs up the old JARs and manifest/state snapshots in `/opt/minecraft/server/.minecraft-update/backups/<transaction>/`. It will **not restart the server**. After upgrading, validate and restart when ready:
 
