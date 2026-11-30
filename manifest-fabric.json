@@ -1,23 +1,80 @@
 {
   "server_dir": "/opt/minecraft/server",
   "minecraft_version": "26.3",
-  "fabric": {"enabled": true},
+  "fabric": {
+    "enabled": true
+  },
   "plugins": [
-    {"name":"BlueMap","project":"swbUV1cr","installed":"bluemap-5.29-fabric.jar","policy":"hold"},
-    {"name":"Chest LockSign","project":null,"installed":"chest-locksign-0.2.1.jar","policy":"hold"},
-    {"name":"ClaimMod","project":null,"installed":"ClaimMod-1.0.8.jar","policy":"hold"},
-    {"name":"Cloth Config","project":"9s6osm5g","installed":"cloth-config-gabric-26.3.159.jar","policy":"hold"},
-    {"name":"Craft Spawn Eggs","project":null,"installed":"craft-spawn-eggs-v2.4.0.0.jar","policy":"hold"},
-    {"name":"Dasik Library","project":null,"installed":"dasik-library-1.12.0.jar","policy":"hold"},
-    {"name":"Fabric API","project":"P7dR8mSH","installed":"fabric-api-0.166.2+26.3.jar","policy":"hold"},
-    {"name":"Fabric Language Kotlin","project":"Ha28R6CL","installed":"fabric-language-kotlin-1.14.2+kotlin.2.4.21.jar","policy":"hold"},
-    {"name":"Geyser","project":"wKkoqHrH","installed":"Geyser-Fabric-2.12.1-b1298.jar","policy":"hold","allow_beta":true},
-    {"name":"Ledger","project":null,"installed":"ledger-1.3.25.jar","policy":"hold"},
-    {"name":"LevelZ","project":null,"installed":"levelz-fabric-2.1.0+B26.3.jar","policy":"hold"},
-    {"name":"LibZ","project":null,"installed":"libz-fabric-1.3.0+B26.3.jar","policy":"hold"},
-    {"name":"LuckPerms","project":"Vebnzrzj","installed":"LuckPerms-Fabric-5.5.85.jar","policy":"hold"},
-    {"name":"Mineable Spawner","project":null,"installed":"mineable-spawner-v2.4.2.jar","policy":"hold"},
-    {"name":"Mouse Tweaks","project":null,"installed":"MouseTweaks-fabric-mc26.3-2.31.jar","policy":"hold"},
-    {"name":"WorldEdit","project":"1u6JkXh5","installed":"worldedit-mod-7.4.6.jar","policy":"hold"}
+    {
+      "name": "BlueMap",
+      "project": "swbUV1cr",
+      "installed": "bluemap-5.29-fabric.jar"
+    },
+    {
+      "name": "Chest LockSign",
+      "project": "oqqAF9yi",
+      "installed": "chest-locksign-0.2.1.jar"
+    },
+    {
+      "name": "ClaimMod",
+      "project": "XoTGYdpA",
+      "installed": "ClaimMod-1.1.0.jar"
+    },
+    {
+      "name": "Cloth Config",
+      "project": "9s6osm5g",
+      "installed": "cloth-config-fabric-26.3.161.jar"
+    },
+    {
+      "name": "Craft Spawn Eggs",
+      "project": "SxtZ1PPE",
+      "installed": "craft-spawn-eggs-v2.4.0.0.jar"
+    },
+    {
+      "name": "Dasik Library",
+      "project": "JVMIalSJ",
+      "installed": "dasik-library-1.13.1+26.1.2-fabric.jar"
+    },
+    {
+      "name": "Fabric API",
+      "project": "P7dR8mSH",
+      "installed": "fabric-api-0.166.2+26.3.jar"
+    },
+    {
+      "name": "Fabric Language Kotlin",
+      "project": "Ha28R6CL",
+      "installed": "fabric-language-kotlin-1.14.2+kotlin.2.4.21.jar"
+    },
+    {
+      "name": "Geyser",
+      "project": "wKkoqHrH",
+      "installed": "Geyser-Fabric-2.12.1-b1316.jar",
+      "allow_beta": true
+    },
+    {
+      "name": "Ledger",
+      "project": "LVN9ygNV",
+      "installed": "ledger-1.3.25.jar"
+    },
+    {
+      "name": "LuckPerms",
+      "project": "Vebnzrzj",
+      "installed": "LuckPerms-Fabric-5.5.85.jar"
+    },
+    {
+      "name": "Mineable Spawner",
+      "project": "vj1HfksH",
+      "installed": "mineable-spawner-v2.4.2.jar"
+    },
+    {
+      "name": "Mouse Tweaks",
+      "project": "aC3cM3Vq",
+      "installed": "MouseTweaks-fabric-mc26.3-2.31.jar"
+    },
+    {
+      "name": "WorldEdit",
+      "project": "1u6JkXh5",
+      "installed": "worldedit-mod-7.4.6.jar"
+    }
   ]
 }
