@@ -81,7 +81,8 @@ def candidates(plugin, mc):
     params = urllib.parse.urlencode({"game_versions": json.dumps([mc]), "loaders": json.dumps(["paper", "spigot", "bukkit"])})
     versions = request(f"{BASE}/project/{urllib.parse.quote(plugin['project'])}/version?{params}")
     # Only explicitly compatible full releases, never betas/alphas or unspecified releases.
-    versions = [v for v in versions if v.get("version_type") == "release" and mc in v.get("game_versions", []) and set(v.get("loaders", [])) & {"paper", "spigot", "bukkit"}]
+    allowed = {"release", "beta"} if plugin.get("allow_beta", False) else {"release"}
+    versions = [v for v in versions if v.get("version_type") in allowed and mc in v.get("game_versions", []) and set(v.get("loaders", [])) & {"paper", "spigot", "bukkit"}]
     # Prefer a purpose-built Paper artifact, even when a more recently published
     # Spigot build exists. Modrinth loader tags alone can describe both variants.
     versions.sort(key=lambda v: (paper_preference(v), v.get("date_published", ""), v.get("id", "")), reverse=True)
@@ -181,9 +182,6 @@ def plan(manifest, state):
         # When no tracked version exists, exact filename alone is not definitive.
         if not tracked and local_hash in hashes.values():
             continue
-        if new == old:
-            entries.append({"kind":"blocked", "name":name, "reason":"Upstream reuses the same JAR filename; manually update with backup (in-place updates not supported)"})
-            continue
         entries.append({"kind":"plugin", "name":name, "old":old, "new":new, "version":v["version_number"], "version_id":v["id"], "url":f["url"], "hash":expected, "algorithm":algorithm, "original_sha256":local_hash})
     return entries
 
@@ -226,6 +224,29 @@ def adopt(manifest, state):
 
 def save_manifest(path, manifest):
     atomic_json(path, manifest)
+
+
+def set_hold(manifest_path, manifest, name, held):
+    matches = [p for p in manifest["plugins"] if p["name"].casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"Unknown or ambiguous plugin: {name}. Use 'list' to see names")
+    p = matches[0]
+    if not held and p["name"].casefold() == "geyser":
+        updater = next((x for x in manifest["plugins"] if x["name"].casefold() == "geyserupdater"), None)
+        if updater and (Path(manifest["server_dir"]) / "plugins" / updater["installed"]).exists():
+            raise ValueError("Remove GeyserUpdater's JAR and restart the Minecraft service before unholding Geyser")
+    p["policy"] = "hold" if held else "managed"
+    save_manifest(manifest_path, manifest)
+    print(f"{p['name']}: {'held' if held else 'managed'}")
+
+
+def set_beta(manifest_path, manifest, name, enabled):
+    matches = [p for p in manifest["plugins"] if p["name"].casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"Unknown or ambiguous plugin: {name}")
+    matches[0]["allow_beta"] = enabled
+    save_manifest(manifest_path, manifest)
+    print(f"{matches[0]['name']}: beta releases {'enabled' if enabled else 'disabled'}")
 
 
 def upgrade(manifest_path, manifest, state, entries):
@@ -273,9 +294,14 @@ def upgrade(manifest_path, manifest, state, entries):
             base = root if e["kind"] == "paper" else root / "plugins"
             src = stage / e["stage"]
             dst = base / e["new"]
-            if dst.exists() and sha256(dst) != sha256(src):
+            if dst.exists() and e["old"] != e["new"] and sha256(dst) != sha256(src):
                 raise ValueError(f"Refusing to overwrite existing different file: {dst}")
-            if not dst.exists():
+            if e["old"] == e["new"]:
+                if sha256(dst) != e["original_sha256"]:
+                    raise ValueError(f"Installed file modified since plan: {dst}")
+                os.chmod(src, dst.stat().st_mode & 0o777)
+                os.replace(src, dst)
+            elif not dst.exists():
                 os.replace(src, dst)
             if e["kind"] == "paper":
                 temp_link = root / (".server.jar-" + transaction)
@@ -316,7 +342,7 @@ def rollback(manifest_path, manifest, state, tx):
         if current.exists() and sha256(current) != c["after_sha256"]:
             raise ValueError(f"Refusing rollback: modified file {current}")
         prior = base / c["old"]
-        if prior.exists() and sha256(prior) != c["before_sha256"]:
+        if prior.exists() and c["old"] != c["new"] and sha256(prior) != c["before_sha256"]:
             raise ValueError(f"Refusing rollback: previous filename in use {prior}")
         if sha256(b / c["backup"]) != c["before_sha256"]:
             raise ValueError(f"Corrupt backup: {c['backup']}")
@@ -327,7 +353,11 @@ def rollback(manifest_path, manifest, state, tx):
     for c in reversed(journal["changes"]):
         base = root if c["kind"] == "paper" else root / "plugins"
         prior = base / c["old"]
-        if not prior.exists():
+        if c["old"] == c["new"]:
+            temp = prior.with_name(".rollback-" + tx + "-" + prior.name)
+            shutil.copy2(b / c["backup"], temp)
+            os.replace(temp, prior)
+        elif not prior.exists():
             shutil.copy2(b / c["backup"], prior)
         if c["kind"] == "paper":
             link = root / (".server.jar-rollback-" + tx)
@@ -348,6 +378,11 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
     for command in ("check", "upgrade", "list", "adopt", "history"):
         sub.add_parser(command)
+    for command in ("hold", "unhold"):
+        sub.add_parser(command).add_argument("plugin", help="Plugin name from 'list' (case-insensitive)")
+    beta = sub.add_parser("beta", help="Opt a plugin into or out of Modrinth beta builds")
+    beta.add_argument("plugin")
+    beta.add_argument("mode", choices=("on", "off"))
     rb = sub.add_parser("rollback")
     rb.add_argument("transaction", nargs="?", help="Transaction ID (default: most recent complete)")
     a = p.parse_args()
@@ -363,6 +398,10 @@ def main():
         state = state_load(root)
         if a.command == "adopt":
             adopt(manifest, state)
+        elif a.command in ("hold", "unhold"):
+            set_hold(manifest_path, manifest, a.plugin, a.command == "hold")
+        elif a.command == "beta":
+            set_beta(manifest_path, manifest, a.plugin, a.mode == "on")
         elif a.command == "list":
             print(f"Paper {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
             for item in manifest["plugins"]:
