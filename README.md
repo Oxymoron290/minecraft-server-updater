@@ -1,6 +1,28 @@
 # minecraft-update
 
-A conservative update manager for a Debian Paper server. Python 3.11+ and standard library only. Uses PaperMC Fill v3 and Modrinth v2; has no scheduled jobs and never calls `systemctl` itself.
+A conservative update manager for Debian Paper and Fabric servers. Python 3.11+ and standard library only. Uses PaperMC Fill v3, Fabric Meta v2, and Modrinth v2; has no scheduled jobs and never calls `systemctl` itself.
+
+## Fabric installation (minecrafter / Pringles)
+
+The ZIP includes `manifest-fabric.json` with all 16 JARs from the provided `/opt/minecraft/server/mods` listing. Each mod starts **held** to prevent unreviewed upgrades across Fabric dependencies. Modrinth project IDs for obscure mods are deliberately left `null`; `adopt` attempts to resolve them by the exact SHA-512 of the installed JAR, and saves confirmed project IDs to the manifest. Mods not indexed by Modrinth require manual project identification and remain held.
+
+Upload the extracted folder to `minecrafter` (rather than `minecraft`), then on `minecrafter`:
+
+```bash
+sudo install -d -m 755 /opt/minecraft-update /etc/minecraft-update
+sudo install -m 755 /tmp/minecraft-update/minecraft_update.py /opt/minecraft-update/minecraft_update.py
+sudo install -m 644 /tmp/minecraft-update/manifest-fabric.json /etc/minecraft-update/manifest.json
+sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update
+sudo minecraft-update list
+sudo minecraft-update adopt
+sudo minecraft-update check
+```
+
+Inspect any `UNRECOGNIZED` or `MISMATCH` results before unholding. To allow a particular mod, run `sudo minecraft-update unhold 'Fabric API'`, then `check` and `upgrade`. Holds only block installation; they do not stop the updater from checking recognized mods. **Fabric loader** upgrades are checked independently of mod holds, so review compatibility before confirming an upgrade. The existing `server.jar` symlink is updated to the new launcher JAR, but Minecraft is **never restarted automatically**.
+
+The Fabric Meta-generated launcher JAR has no vendor-published download checksum. For that one artifact, the program downloads twice and compares SHA-256 hashes, displays the hash for operator review, and requires confirmation before activation. This detects inconsistent transfers but **is not equivalent to an independent vendor-signed checksum**. Modrinth mod JARs use their published SHA-512 checksums.
+
+The launcher updater retains the Minecraft version at `26.3`, chooses stable Fabric loader and installer versions, and never upgrades the game version automatically. The `fabric.loader_version` and `fabric.installer_version` fields may pin those versions when needed. Neither Minecraft worlds nor plugin/mod data are included in the JAR rollback snapshot. Back them up separately.
 
 ## Install on the Minecraft host
 

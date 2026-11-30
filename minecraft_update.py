@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative Paper + Modrinth updater. Python 3.11+, standard library only."""
+"""Conservative Paper/Fabric + Modrinth updater. Python 3.11+, standard library only."""
 import argparse
 import contextlib
 import datetime as dt
@@ -20,6 +20,18 @@ import uuid
 AGENT = "minecraft-update/1.0 (self-hosted Paper administrator)"
 BASE = "https://api.modrinth.com/v2"
 PAPER = "https://fill.papermc.io/v3"
+FABRIC = "https://meta.fabricmc.net/v2/versions"
+
+
+def server_type(manifest):
+    kind = manifest.get("server_type", "paper")
+    if kind not in ("paper", "fabric"):
+        raise ValueError(f"Unsupported server_type: {kind}")
+    return kind
+
+
+def extension_dir(manifest):
+    return "mods" if server_type(manifest) == "fabric" else "plugins"
 
 
 def request(url):
@@ -85,15 +97,35 @@ def fetch_file(url, dest, expected, algorithm):
             raise ValueError(f"Downloaded file is not a JAR: {dest.name}")
 
 
-def candidates(plugin, mc):
-    params = urllib.parse.urlencode({"game_versions": json.dumps([mc]), "loaders": json.dumps(["paper", "spigot", "bukkit"])})
+def fetch_fabric_launcher(url, dest):
+    # Fabric's generated server launcher endpoint does not publish a checksum.
+    # Fetch twice, compare content, and require explicit operator hash approval.
+    for target in (dest, dest.with_suffix(".verify")):
+        req = urllib.request.Request(url, headers={"User-Agent": AGENT})
+        with urllib.request.urlopen(req, timeout=90) as src, open(target, "xb") as out:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+    other = dest.with_suffix(".verify")
+    if sha256(dest) != sha256(other):
+        raise ValueError("Fabric launcher downloads have mismatched SHA-256 hashes")
+    other.unlink()
+    with open(dest, "rb") as f:
+        if f.read(2) != b"PK":
+            raise ValueError("Fabric launcher is not a JAR")
+    return sha256(dest)
+
+
+def candidates(plugin, mc, kind="paper"):
+    loaders = ["fabric"] if kind == "fabric" else ["paper", "spigot", "bukkit"]
+    params = urllib.parse.urlencode({"game_versions": json.dumps([mc]), "loaders": json.dumps(loaders)})
     versions = request(f"{BASE}/project/{urllib.parse.quote(plugin['project'])}/version?{params}")
     # Only explicitly compatible full releases, never betas/alphas or unspecified releases.
     allowed = {"release", "beta"} if plugin.get("allow_beta", False) else {"release"}
-    versions = [v for v in versions if v.get("version_type") in allowed and mc in v.get("game_versions", []) and set(v.get("loaders", [])) & {"paper", "spigot", "bukkit"}]
+    versions = [v for v in versions if v.get("version_type") in allowed and mc in v.get("game_versions", []) and set(v.get("loaders", [])) & set(loaders)]
     # Prefer a purpose-built Paper artifact, even when a more recently published
     # Spigot build exists. Modrinth loader tags alone can describe both variants.
-    versions.sort(key=lambda v: (paper_preference(v), v.get("date_published", ""), v.get("id", "")), reverse=True)
+    versions.sort(key=lambda v: (paper_preference(v) if kind == "paper" else 0, v.get("date_published", ""), v.get("id", "")), reverse=True)
     return versions
 
 
@@ -111,8 +143,36 @@ def paper_preference(version):
 def plan(manifest, state):
     root = Path(manifest["server_dir"])
     mc = manifest["minecraft_version"]
+    kind = server_type(manifest)
+    extension = extension_dir(manifest)
     entries = []
-    if manifest.get("paper", {}).get("enabled", True):
+    if kind == "fabric" and manifest.get("fabric", {}).get("enabled", True):
+        symlink = root / "server.jar"
+        if not symlink.is_symlink():
+            raise ValueError("Fabric server.jar must be an existing symlink")
+        current = safe_name(os.readlink(symlink))
+        if not (root / current).is_file():
+            raise ValueError("Fabric server.jar target is missing")
+        fabric_config = manifest.get("fabric", {})
+        loaders = request(f"{FABRIC}/loader/{urllib.parse.quote(mc)}")
+        loaders = [x.get("loader", x) for x in loaders]
+        loaders = [x for x in loaders if x.get("stable") and x.get("version")]
+        installers = [x for x in request(f"{FABRIC}/installer") if x.get("stable") and x.get("version")]
+        if not loaders or not installers:
+            raise ValueError("No stable Fabric loader/installer metadata found")
+        loader = loaders[0]["version"]
+        installer = installers[0]["version"]
+        if fabric_config.get("loader_version"):
+            loader = fabric_config["loader_version"]
+        if fabric_config.get("installer_version"):
+            installer = fabric_config["installer_version"]
+        new = safe_name(f"fabric-server-mc.{mc}-loader.{loader}-launcher.{installer}.jar")
+        if current != new:
+            entries.append({"kind":"fabric", "name":"Fabric Loader", "old":current, "new":new,
+                            "version":f"loader {loader}, launcher {installer}",
+                            "url":f"https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/{installer}/server/jar",
+                            "algorithm":"manual-sha256", "original_sha256":sha256(root / current)})
+    if kind == "paper" and manifest.get("paper", {}).get("enabled", True):
         symlink = root / "server.jar"
         if not symlink.is_symlink():
             raise ValueError("server.jar must be an existing symlink; refusing to replace a real file")
@@ -145,18 +205,22 @@ def plan(manifest, state):
             raise ValueError(f"Duplicate installed JAR: {old}")
         seen.add(old)
         policy = p.get("policy", "managed")
+        path = root / extension / old
+        if not p.get("project"):
+            entries.append({"kind":"hold" if policy == "hold" else "blocked", "name":name,
+                            "reason":"Modrinth project not identified; run adopt or set project ID"})
+            continue
         if policy == "hold":
-            path = root / "plugins" / old
             if not path.is_file() or path.is_symlink():
                 entries.append({"kind":"hold", "name":name, "reason":"installed JAR missing; no changes permitted"})
                 continue
-            releases = candidates(p, mc)
+            releases = candidates(p, mc, kind)
             if not releases:
                 entries.append({"kind":"hold", "name":name, "reason":f"no qualifying {mc} release; no changes permitted"})
                 continue
             latest = releases[0]
             jars = [f for f in latest.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
-            paper_jars = [f for f in jars if re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
+            paper_jars = [f for f in jars if kind == "paper" and re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
             selected = paper_jars if paper_jars else [f for f in jars if f.get("primary")]
             if not selected:
                 selected = jars
@@ -174,13 +238,12 @@ def plan(manifest, state):
             continue
         if policy != "managed":
             raise ValueError(f"Unknown policy {policy} for {name}")
-        path = root / "plugins" / old
         if not path.is_file() or path.is_symlink():
             entries.append({"kind":"blocked", "name":name, "reason":f"Expected installed file missing or symlink: {old}"})
             continue
-        versions = candidates(p, mc)
+        versions = candidates(p, mc, kind)
         if not versions:
-            entries.append({"kind":"blocked", "name":name, "reason":f"No explicit stable {mc} Paper-compatible release"})
+            entries.append({"kind":"blocked", "name":name, "reason":f"No eligible {mc} {kind} release"})
             continue
         v = versions[0]
         required = [d for d in v.get("dependencies", []) if d.get("dependency_type") == "required" and d.get("project_id")]
@@ -189,7 +252,7 @@ def plan(manifest, state):
             entries.append({"kind":"blocked", "name":name, "reason":"New release requires a project absent from manifest"})
             continue
         all_jars = [f for f in v.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
-        paper_jars = [f for f in all_jars if re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
+        paper_jars = [f for f in all_jars if kind == "paper" and re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
         files = paper_jars if paper_jars else [f for f in all_jars if f.get("primary")]
         if not files:
             files = all_jars
@@ -227,18 +290,17 @@ def state_load(root):
     return json.loads(p.read_text()) if p.exists() else {"plugins":{}, "history":[]}
 
 
-def adopt(manifest, state):
+def adopt(manifest, state, manifest_path=None):
     root = Path(manifest["server_dir"])
+    extension = extension_dir(manifest)
     for p in manifest["plugins"]:
-        if p.get("policy", "managed") != "managed":
-            continue
-        file = root / "plugins" / safe_name(p["installed"])
+        file = root / extension / safe_name(p["installed"])
         if not file.is_file() or file.is_symlink():
             print(f"SKIP {p['name']}: expected JAR not found")
             continue
         h = sha256(file)
         params = urllib.parse.urlencode({"algorithm":"sha512"})
-        digest = hashlib.sha512(file.read_bytes()).hexdigest()
+        digest = digest_file(file, "sha512")
         try:
             v = request(f"{BASE}/version_file/{digest}?{params}")
         except urllib.error.HTTPError as e:
@@ -246,12 +308,17 @@ def adopt(manifest, state):
                 print(f"UNRECOGNIZED {p['name']}: not indexed on Modrinth; will not adopt")
                 continue
             raise
-        if v.get("project_id") != p["project"]:
+        if p.get("project") and v.get("project_id") != p["project"]:
             print(f"MISMATCH {p['name']}: hash resolves to another project; will not adopt")
             continue
+        if not p.get("project"):
+            p["project"] = v["project_id"]
+            print(f"DISCOVERED {p['name']} Modrinth project {p['project']}")
         state.setdefault("plugins", {})[p["name"]] = {"sha256":h,"version_id":v["id"],"version":v["version_number"],"file":p["installed"]}
         print(f"ADOPTED {p['name']} {v['version_number']}")
     atomic_json(state_path(root), state)
+    if manifest_path:
+        save_manifest(manifest_path, manifest)
 
 
 def save_manifest(path, manifest):
@@ -265,7 +332,7 @@ def set_hold(manifest_path, manifest, name, held):
     p = matches[0]
     if not held and p["name"].casefold() == "geyser":
         updater = next((x for x in manifest["plugins"] if x["name"].casefold() == "geyserupdater"), None)
-        if updater and (Path(manifest["server_dir"]) / "plugins" / updater["installed"]).exists():
+        if updater and (Path(manifest["server_dir"]) / extension_dir(manifest) / updater["installed"]).exists():
             raise ValueError("Remove GeyserUpdater's JAR and restart the Minecraft service before unholding Geyser")
     p["policy"] = "hold" if held else "managed"
     save_manifest(manifest_path, manifest)
@@ -283,7 +350,8 @@ def set_beta(manifest_path, manifest, name, enabled):
 
 def upgrade(manifest_path, manifest, state, entries):
     root = Path(manifest["server_dir"])
-    changes = [e for e in entries if e["kind"] in ("paper", "plugin")]
+    extension = extension_dir(manifest)
+    changes = [e for e in entries if e["kind"] in ("paper", "fabric", "plugin")]
     if any(e["kind"] == "blocked" for e in entries):
         raise ValueError("Blocked plugins detected; resolve or mark them 'hold' before upgrading")
     if not changes:
@@ -301,9 +369,12 @@ def upgrade(manifest_path, manifest, state, entries):
     try:
         for i, e in enumerate(changes):
             filename = f"{i:02d}-{e['new']}"
-            fetch_file(e["url"], stage / filename, e["hash"], e["algorithm"])
+            if e["kind"] == "fabric":
+                e["hash"] = fetch_fabric_launcher(e["url"], stage / filename)
+            else:
+                fetch_file(e["url"], stage / filename, e["hash"], e["algorithm"])
             e["stage"] = filename
-            base = root if e["kind"] == "paper" else root / "plugins"
+            base = root if e["kind"] in ("paper", "fabric") else root / extension
             old = base / e["old"]
             if not old.is_file() or old.is_symlink():
                 raise ValueError(f"Installed artifact missing or symlink: {old}")
@@ -311,11 +382,13 @@ def upgrade(manifest_path, manifest, state, entries):
             if e.get("original_sha256") and original_hash != e["original_sha256"]:
                 raise ValueError(f"Installed artifact changed during update: {old}")
             shutil.copy2(old, backup / filename)
-            journal["changes"].append({"kind":e["kind"],"name":e["name"],"old":e["old"],"new":e["new"],"backup":filename,"before_sha256":original_hash,"after_sha256":sha256(stage / filename)})
+            journal["changes"].append({"kind":e["kind"],"name":e["name"],"old":e["old"],"new":e["new"],"backup":filename,"before_sha256":original_hash,"after_sha256":sha256(stage / filename),"directory":extension})
         atomic_json(backup / "journal.json", journal)
         print(f"Verified and backed up {len(changes)} JAR(s). Transaction {transaction}")
         for e in changes:
             print(f"  {e['name']}: {e['old']} -> {e['new']}")
+            if e["kind"] == "fabric":
+                print(f"  Fabric launcher SHA-256: {e['hash']} (two matching downloads; no vendor-published checksum)")
         response = input("Type UPGRADE to activate these files (no restart): ")
         if response != "UPGRADE":
             print("Canceled; existing JARs untouched.")
@@ -323,7 +396,7 @@ def upgrade(manifest_path, manifest, state, entries):
         journal["status"] = "applying"
         atomic_json(backup / "journal.json", journal)
         for e in changes:
-            base = root if e["kind"] == "paper" else root / "plugins"
+            base = root if e["kind"] in ("paper", "fabric") else root / extension
             src = stage / e["stage"]
             dst = base / e["new"]
             if dst.exists() and e["old"] != e["new"] and sha256(dst) != sha256(src):
@@ -335,7 +408,7 @@ def upgrade(manifest_path, manifest, state, entries):
                 os.replace(src, dst)
             elif not dst.exists():
                 os.replace(src, dst)
-            if e["kind"] == "paper":
+            if e["kind"] in ("paper", "fabric"):
                 temp_link = root / (".server.jar-" + transaction)
                 os.symlink(e["new"], temp_link)
                 os.replace(temp_link, root / "server.jar")
@@ -369,7 +442,7 @@ def rollback(manifest_path, manifest, state, tx):
         raise ValueError("Transaction never began applying")
     # Refuse rollback if any current target has been subsequently changed.
     for c in journal["changes"]:
-        base = root if c["kind"] == "paper" else root / "plugins"
+        base = root if c["kind"] in ("paper", "fabric") else root / c.get("directory", "plugins")
         current = base / c["new"]
         if current.exists() and sha256(current) != c["after_sha256"]:
             raise ValueError(f"Refusing rollback: modified file {current}")
@@ -383,7 +456,7 @@ def rollback(manifest_path, manifest, state, tx):
         print("Canceled")
         return
     for c in reversed(journal["changes"]):
-        base = root if c["kind"] == "paper" else root / "plugins"
+        base = root if c["kind"] in ("paper", "fabric") else root / c.get("directory", "plugins")
         prior = base / c["old"]
         if c["old"] == c["new"]:
             temp = prior.with_name(".rollback-" + tx + "-" + prior.name)
@@ -391,7 +464,7 @@ def rollback(manifest_path, manifest, state, tx):
             os.replace(temp, prior)
         elif not prior.exists():
             shutil.copy2(b / c["backup"], prior)
-        if c["kind"] == "paper":
+        if c["kind"] in ("paper", "fabric"):
             link = root / (".server.jar-rollback-" + tx)
             os.symlink(c["old"], link)
             os.replace(link, root / "server.jar")
@@ -450,21 +523,22 @@ def main():
     manifest_path = a.manifest.resolve()
     manifest = json.loads(manifest_path.read_text())
     root = Path(manifest["server_dir"]).resolve()
-    if not root.is_dir() or not (root / "plugins").is_dir():
-        raise ValueError(f"Minecraft root/plugins not found: {root}")
+    extension = extension_dir(manifest)
+    if not root.is_dir() or not (root / extension).is_dir():
+        raise ValueError(f"Minecraft root/{extension} not found: {root}")
     lockdir = root / ".minecraft-update"
     lockdir.mkdir(exist_ok=True)
     with open(lockdir / "lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = state_load(root)
         if a.command == "adopt":
-            adopt(manifest, state)
+            adopt(manifest, state, manifest_path)
         elif a.command in ("hold", "unhold"):
             set_hold(manifest_path, manifest, a.plugin, a.command == "hold")
         elif a.command == "beta":
             set_beta(manifest_path, manifest, a.plugin, a.mode == "on")
         elif a.command == "list":
-            print(f"Paper {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
+            print(f"{server_type(manifest).title()} {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
             for item in manifest["plugins"]:
                 print(f"{item['name']:<26} {item['installed']:<40} {item.get('policy','managed')}")
         elif a.command == "history":
