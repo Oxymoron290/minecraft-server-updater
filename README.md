@@ -1,0 +1,58 @@
+# minecraft-update
+
+A conservative update manager for a Debian Paper server. Python 3.11+ and standard library only. Uses PaperMC Fill v3 and Modrinth v2; has no scheduled jobs and never calls `systemctl` itself.
+
+## Install on the Minecraft host
+
+Copy this directory to the Linux host (e.g. `scp -r minecraft-update oxymoron@minecraft:/tmp/`). Then, on the Linux host:
+
+```bash
+sudo install -d -m 755 /opt/minecraft-update /etc/minecraft-update
+sudo install -m 755 /tmp/minecraft-update/minecraft_update.py /opt/minecraft-update/minecraft_update.py
+sudo install -m 644 /tmp/minecraft-update/manifest.json /etc/minecraft-update/manifest.json
+sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update
+sudo minecraft-update list
+```
+
+If `/usr/local/bin/minecraft-update` already exists, inspect it before changing the symlink. The sample manifest assumes `server.jar` is a symlink and that the JAR filenames in the original spreadsheet actually exist under `/opt/minecraft/server/plugins`. **Run `list` and edit `installed` entries before anything else**: your live JAR filenames may differ, especially if you have already upgraded manually. The program refuses to act on a managed plugin whose listed installed JAR is absent.
+
+```bash
+sudo editor /etc/minecraft-update/manifest.json
+sudo minecraft-update adopt
+sudo minecraft-update hold ClaimsPlus
+sudo minecraft-update unhold ClaimsPlus
+sudo minecraft-update beta Geyser on
+sudo minecraft-update check
+sudo minecraft-update upgrade
+sudo minecraft-update history
+sudo minecraft-update rollback TRANSACTION_ID
+```
+
+`adopt` identifies currently installed Modrinth JARs using their SHA-512 hashes and records authoritative version IDs. If Modrinth does not recognize a locally built or modified JAR, the tool does not invent an installed version. Leave it held until you replace it with a known official release. `adopt` never downloads or modifies a plugin JAR.
+
+The `upgrade` command downloads and verifies all proposed updates **before** requesting that you type `UPGRADE`. It backs up the old JARs and manifest/state snapshots in `/opt/minecraft/server/.minecraft-update/backups/<transaction>/`. It will **not restart the server**. After upgrading, validate and restart when ready:
+
+```bash
+sudo systemctl restart minecraft
+sudo journalctl -u minecraft -n 120 --no-pager
+```
+
+Rollback restores previous JARs and the prior manifest/state (again requiring a manual restart). Use `history` to find transaction IDs. Rollback is intended for the most recent change; avoid rolling back older transactions out of order. No plugin **data** or world backup is taken. Make a proper world/database backup before introducing major plugin or Minecraft changes.
+
+## Important policies
+
+- The manifest tracks Minecraft `26.3` and only explicit Modrinth `release` builds declaring compatibility with `26.3` and Paper/Spigot/Bukkit. It intentionally does not guess compatibility from earlier MC versions.
+- When separate Paper and Spigot artifacts are published, the updater prioritizes a Paper-labeled JAR and prefers Paper releases over newer Spigot-only releases. Spigot/Bukkit remains a fallback for plugins without dedicated Paper builds.
+- ClaimsPlus and CoreProtect start `hold` because their spreadsheet entries predate your declared 26.3 target.
+- `GeyserUpdater` and `Geyser` start `hold`. Your spreadsheet calls the updater 'floodgate', but its project ID is for the Geyser updater, **not Floodgate**. To switch Geyser management to this CLI, remove the GeyserUpdater JAR, restart Minecraft, then run `sudo minecraft-update beta Geyser on`, `sudo minecraft-update unhold Geyser`, and `sudo minecraft-update adopt`. Geyser's Modrinth releases (including version ID `oZDkECAI`) are tagged **beta**, even though they declare Paper and Minecraft 26.3 support. Only Geyser is opted into betas by default in the bundled manifest.
+- Plugin dependency metadata is checked for required Modrinth projects; **plugin compatibility cannot be guaranteed from metadata alone**. Check upstream changelogs, especially for coordinated Multiverse/WorldEdit/WorldGuard upgrades.
+- The manifest lists 14 plugins by their supplied Modrinth IDs. Plugins installed on disk but not listed are left alone.
+- `check` is read-only except for creation of the updater's lock directory/file. The updater doesn't update itself.
+- Running `upgrade` as root may produce root-owned JAR files; this is normally fine for read-only loading. Adjust ownership if your service account needs to manage those files.
+- This first release uses a transaction journal and backups, but a crash midway through applying multiple JARs can leave a partial update. Do not restart Minecraft after an interrupted update; inspect `history`, then rollback the `applying` transaction explicitly.
+- The updater backs up and atomically replaces JARs even if the upstream reuses the same filename (such as `Geyser-Spigot.jar`). It refuses unrelated files colliding with a *different* destination name.
+
+## API references
+
+- PaperMC: https://docs.papermc.io/misc/downloads-service/
+- Modrinth: https://docs.modrinth.com/api/operations/getprojectversions/

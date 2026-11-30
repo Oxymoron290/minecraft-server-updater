@@ -1,0 +1,21 @@
+{
+  "server_dir": "/opt/minecraft/server",
+  "minecraft_version": "26.3",
+  "paper": {"enabled": true, "channel": "STABLE"},
+  "plugins": [
+    {"name":"ClaimsPlus","project":"521KygBH","installed":"ClaimsPlus.jar","policy":"hold","note":"Spreadsheet lists only 26.1.x compatibility; review manually before enabling."},
+    {"name":"BlueMap","project":"swbUV1cr","installed":"bluemap-5.29-paper.jar"},
+    {"name":"CoreProtect","project":"Lu3KuzdV","installed":"CoreProtect-CE-24.1.jar","policy":"hold","note":"Spreadsheet lists 26.2 compatibility; review before enabling."},
+    {"name":"GeyserUpdater","project":"GOBGotbW","installed":"geyserupdater-spigot.jar","policy":"hold","note":"Held to avoid two update managers modifying Geyser. Not Floodgate."},
+    {"name":"Geyser","project":"wKkoqHrH","installed":"Geyser-Spigot.jar","policy":"hold","allow_beta":true,"note":"Official Geyser builds are marked beta on Modrinth. Remove GeyserUpdater and restart before unholding."},
+    {"name":"LuckPerms","project":"Vebnzrzj","installed":"LuckPerms-Bukkit-5.5.71.jar"},
+    {"name":"Multiverse-Core","project":"3wmN97b8","installed":"multiverse-core-5.8.2.jar"},
+    {"name":"Multiverse-Inventories","project":"qvdtDX3s","installed":"multiverse-inventories-5.3.6.jar"},
+    {"name":"Multiverse-NetherPortals","project":"vtawPsTo","installed":"multiverse-netherportals-5.1.0.jar"},
+    {"name":"Multiverse-Portals","project":"8VMk6P0I","installed":"multiverse-portals-5.3.0.jar"},
+    {"name":"Multiverse-SignPortals","project":"WuErDeI1","installed":"multiverse-signportals-5.0.4.jar"},
+    {"name":"ViaVersion","project":"P1OZGk5p","installed":"ViaVersion-5.12.3.jar"},
+    {"name":"WorldEdit","project":"1u6JkXh5","installed":"worldedit-bukkit-7.4.6.jar"},
+    {"name":"WorldGuard","project":"DKY9btbd","installed":"worldguard-bukkit-7.0.21.jar"}
+  ]
+}

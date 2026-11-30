@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Conservative Paper + Modrinth updater. Python 3.11+, standard library only."""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+AGENT = "minecraft-update/1.0 (self-hosted Paper administrator)"
+BASE = "https://api.modrinth.com/v2"
+PAPER = "https://fill.papermc.io/v3"
+
+
+def request(url):
+    req = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=35) as response:
+        return json.load(response)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def safe_name(name):
+    if not name or name in (".", "..") or Path(name).name != name or not name.lower().endswith(".jar"):
+        raise ValueError(f"Unsafe JAR name: {name!r}")
+    return name
+
+
+def atomic_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def fetch_file(url, dest, expected, algorithm):
+    if algorithm not in ("sha256", "sha512") or not re.fullmatch(r"[a-fA-F0-9]+", expected):
+        raise ValueError("No trusted checksum for this artifact")
+    if not url.startswith("https://"):
+        raise ValueError("Insecure download URL")
+    digest = hashlib.new(algorithm)
+    req = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    with urllib.request.urlopen(req, timeout=90) as src, open(dest, "xb") as out:
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            digest.update(block)
+            out.write(block)
+        out.flush()
+        os.fsync(out.fileno())
+    if digest.hexdigest().lower() != expected.lower():
+        raise ValueError(f"Checksum mismatch for {dest.name}")
+    with open(dest, "rb") as f:
+        if f.read(2) != b"PK":
+            raise ValueError(f"Downloaded file is not a JAR: {dest.name}")
+
+
+def candidates(plugin, mc):
+    params = urllib.parse.urlencode({"game_versions": json.dumps([mc]), "loaders": json.dumps(["paper", "spigot", "bukkit"])})
+    versions = request(f"{BASE}/project/{urllib.parse.quote(plugin['project'])}/version?{params}")
+    # Only explicitly compatible full releases, never betas/alphas or unspecified releases.
+    allowed = {"release", "beta"} if plugin.get("allow_beta", False) else {"release"}
+    versions = [v for v in versions if v.get("version_type") in allowed and mc in v.get("game_versions", []) and set(v.get("loaders", [])) & {"paper", "spigot", "bukkit"}]
+    # Prefer a purpose-built Paper artifact, even when a more recently published
+    # Spigot build exists. Modrinth loader tags alone can describe both variants.
+    versions.sort(key=lambda v: (paper_preference(v), v.get("date_published", ""), v.get("id", "")), reverse=True)
+    return versions
+
+
+def paper_preference(version):
+    jars = [f.get("filename", "").lower() for f in version.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
+    if any(re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", jar) for jar in jars):
+        return 3
+    if any(re.search(r"(?:^|[-_.])(?:spigot|bukkit)(?:[-_.]|$)", jar) for jar in jars):
+        return 1
+    if "paper" in version.get("loaders", []):
+        return 2
+    return 0
+
+
+def plan(manifest, state):
+    root = Path(manifest["server_dir"])
+    mc = manifest["minecraft_version"]
+    entries = []
+    if manifest.get("paper", {}).get("enabled", True):
+        symlink = root / "server.jar"
+        if not symlink.is_symlink():
+            raise ValueError("server.jar must be an existing symlink; refusing to replace a real file")
+        current = os.readlink(symlink)
+        safe_name(current)
+        if not (root / current).is_file():
+            raise ValueError("server.jar symlink target is missing")
+        builds = request(f"{PAPER}/projects/paper/versions/{urllib.parse.quote(mc)}/builds")
+        if isinstance(builds, dict):
+            builds = builds.get("builds", [])
+        channel = manifest.get("paper", {}).get("channel", "STABLE")
+        builds = [b for b in builds if b.get("channel", "").upper() == channel.upper()]
+        builds.sort(key=lambda b: int(b["id"]), reverse=True)
+        if not builds:
+            raise ValueError(f"No Paper builds in channel {channel!r} for {mc}")
+        b = builds[0]
+        download = b.get("downloads", {}).get("server:default", {})
+        checksum = download.get("checksums", {}).get("sha256")
+        if not checksum:
+            raise ValueError("Paper API did not provide a SHA-256 checksum")
+        name = safe_name(download.get("name", f"paper-{mc}-{b['id']}.jar"))
+        desired = {"kind":"paper", "name":"Paper", "old":current, "new":name, "version":str(b["id"]), "url":download["url"], "hash":checksum, "algorithm":"sha256"}
+        if current != name:
+            entries.append(desired)
+    seen = set()
+    for p in manifest["plugins"]:
+        name = p["name"]
+        old = safe_name(p["installed"])
+        if old in seen:
+            raise ValueError(f"Duplicate installed JAR: {old}")
+        seen.add(old)
+        policy = p.get("policy", "managed")
+        if policy == "hold":
+            entries.append({"kind":"hold", "name":name, "reason":p.get("note", "held by policy")})
+            continue
+        if policy != "managed":
+            raise ValueError(f"Unknown policy {policy} for {name}")
+        path = root / "plugins" / old
+        if not path.is_file() or path.is_symlink():
+            entries.append({"kind":"blocked", "name":name, "reason":f"Expected installed file missing or symlink: {old}"})
+            continue
+        versions = candidates(p, mc)
+        if not versions:
+            entries.append({"kind":"blocked", "name":name, "reason":f"No explicit stable {mc} Paper-compatible release"})
+            continue
+        v = versions[0]
+        required = [d for d in v.get("dependencies", []) if d.get("dependency_type") == "required" and d.get("project_id")]
+        known_projects = {x["project"] for x in manifest["plugins"]}
+        if any(d["project_id"] not in known_projects for d in required):
+            entries.append({"kind":"blocked", "name":name, "reason":"New release requires a project absent from manifest"})
+            continue
+        all_jars = [f for f in v.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
+        paper_jars = [f for f in all_jars if re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
+        files = paper_jars if paper_jars else [f for f in all_jars if f.get("primary")]
+        if not files:
+            files = all_jars
+        if len(files) != 1:
+            entries.append({"kind":"blocked", "name":name, "reason":"Ambiguous JAR selection"})
+            continue
+        f = files[0]
+        new = safe_name(f["filename"])
+        hashes = f.get("hashes", {})
+        algorithm = "sha512" if hashes.get("sha512") else "sha256"
+        expected = hashes.get(algorithm)
+        if not expected:
+            entries.append({"kind":"blocked", "name":name, "reason":"Missing published checksum"})
+            continue
+        tracked = state.get("plugins", {}).get(name, {})
+        local_hash = sha256(path)
+        if tracked and tracked.get("sha256") != local_hash:
+            entries.append({"kind":"blocked", "name":name, "reason":"Installed JAR changed outside updater; reconcile with 'adopt'"})
+            continue
+        if tracked.get("version_id") == v["id"]:
+            continue
+        # When no tracked version exists, exact filename alone is not definitive.
+        if not tracked and local_hash in hashes.values():
+            continue
+        entries.append({"kind":"plugin", "name":name, "old":old, "new":new, "version":v["version_number"], "version_id":v["id"], "url":f["url"], "hash":expected, "algorithm":algorithm, "original_sha256":local_hash})
+    return entries
+
+
+def state_path(root):
+    return root / ".minecraft-update" / "state.json"
+
+
+def state_load(root):
+    p = state_path(root)
+    return json.loads(p.read_text()) if p.exists() else {"plugins":{}, "history":[]}
+
+
+def adopt(manifest, state):
+    root = Path(manifest["server_dir"])
+    for p in manifest["plugins"]:
+        if p.get("policy", "managed") != "managed":
+            continue
+        file = root / "plugins" / safe_name(p["installed"])
+        if not file.is_file() or file.is_symlink():
+            print(f"SKIP {p['name']}: expected JAR not found")
+            continue
+        h = sha256(file)
+        params = urllib.parse.urlencode({"algorithm":"sha512"})
+        digest = hashlib.sha512(file.read_bytes()).hexdigest()
+        try:
+            v = request(f"{BASE}/version_file/{digest}?{params}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"UNRECOGNIZED {p['name']}: not indexed on Modrinth; will not adopt")
+                continue
+            raise
+        if v.get("project_id") != p["project"]:
+            print(f"MISMATCH {p['name']}: hash resolves to another project; will not adopt")
+            continue
+        state.setdefault("plugins", {})[p["name"]] = {"sha256":h,"version_id":v["id"],"version":v["version_number"],"file":p["installed"]}
+        print(f"ADOPTED {p['name']} {v['version_number']}")
+    atomic_json(state_path(root), state)
+
+
+def save_manifest(path, manifest):
+    atomic_json(path, manifest)
+
+
+def set_hold(manifest_path, manifest, name, held):
+    matches = [p for p in manifest["plugins"] if p["name"].casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"Unknown or ambiguous plugin: {name}. Use 'list' to see names")
+    p = matches[0]
+    if not held and p["name"].casefold() == "geyser":
+        updater = next((x for x in manifest["plugins"] if x["name"].casefold() == "geyserupdater"), None)
+        if updater and (Path(manifest["server_dir"]) / "plugins" / updater["installed"]).exists():
+            raise ValueError("Remove GeyserUpdater's JAR and restart the Minecraft service before unholding Geyser")
+    p["policy"] = "hold" if held else "managed"
+    save_manifest(manifest_path, manifest)
+    print(f"{p['name']}: {'held' if held else 'managed'}")
+
+
+def set_beta(manifest_path, manifest, name, enabled):
+    matches = [p for p in manifest["plugins"] if p["name"].casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"Unknown or ambiguous plugin: {name}")
+    matches[0]["allow_beta"] = enabled
+    save_manifest(manifest_path, manifest)
+    print(f"{matches[0]['name']}: beta releases {'enabled' if enabled else 'disabled'}")
+
+
+def upgrade(manifest_path, manifest, state, entries):
+    root = Path(manifest["server_dir"])
+    changes = [e for e in entries if e["kind"] in ("paper", "plugin")]
+    if any(e["kind"] == "blocked" for e in entries):
+        raise ValueError("Blocked plugins detected; resolve or mark them 'hold' before upgrading")
+    if not changes:
+        print("Nothing to upgrade.")
+        return
+    backup_root = root / ".minecraft-update" / "backups"
+    transaction = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    backup = backup_root / transaction
+    stage = root / ".minecraft-update" / "staging" / transaction
+    backup.mkdir(parents=True)
+    stage.mkdir(parents=True)
+    snapshot = json.loads(json.dumps({"manifest":manifest,"state":state}))
+    atomic_json(backup / "before.json", snapshot)
+    journal = {"id":transaction, "changes":[], "status":"preparing"}
+    try:
+        for i, e in enumerate(changes):
+            filename = f"{i:02d}-{e['new']}"
+            fetch_file(e["url"], stage / filename, e["hash"], e["algorithm"])
+            e["stage"] = filename
+            base = root if e["kind"] == "paper" else root / "plugins"
+            old = base / e["old"]
+            if not old.is_file() or old.is_symlink():
+                raise ValueError(f"Installed artifact missing or symlink: {old}")
+            original_hash = sha256(old)
+            if e.get("original_sha256") and original_hash != e["original_sha256"]:
+                raise ValueError(f"Installed artifact changed during update: {old}")
+            shutil.copy2(old, backup / filename)
+            journal["changes"].append({"kind":e["kind"],"name":e["name"],"old":e["old"],"new":e["new"],"backup":filename,"before_sha256":original_hash,"after_sha256":sha256(stage / filename)})
+        atomic_json(backup / "journal.json", journal)
+        print(f"Verified and backed up {len(changes)} JAR(s). Transaction {transaction}")
+        for e in changes:
+            print(f"  {e['name']}: {e['old']} -> {e['new']}")
+        response = input("Type UPGRADE to activate these files (no restart): ")
+        if response != "UPGRADE":
+            print("Canceled; existing JARs untouched.")
+            return
+        journal["status"] = "applying"
+        atomic_json(backup / "journal.json", journal)
+        for e in changes:
+            base = root if e["kind"] == "paper" else root / "plugins"
+            src = stage / e["stage"]
+            dst = base / e["new"]
+            if dst.exists() and e["old"] != e["new"] and sha256(dst) != sha256(src):
+                raise ValueError(f"Refusing to overwrite existing different file: {dst}")
+            if e["old"] == e["new"]:
+                if sha256(dst) != e["original_sha256"]:
+                    raise ValueError(f"Installed file modified since plan: {dst}")
+                os.chmod(src, dst.stat().st_mode & 0o777)
+                os.replace(src, dst)
+            elif not dst.exists():
+                os.replace(src, dst)
+            if e["kind"] == "paper":
+                temp_link = root / (".server.jar-" + transaction)
+                os.symlink(e["new"], temp_link)
+                os.replace(temp_link, root / "server.jar")
+            else:
+                if e["old"] != e["new"]:
+                    (base / e["old"]).unlink()
+                next_p = next(p for p in manifest["plugins"] if p["name"] == e["name"])
+                next_p["installed"] = e["new"]
+                state.setdefault("plugins", {})[e["name"]] = {"file":e["new"],"sha256":sha256(dst),"version_id":e["version_id"],"version":e["version"]}
+        state.setdefault("history", []).append(transaction)
+        save_manifest(manifest_path, manifest)
+        atomic_json(state_path(root), state)
+        journal["status"] = "complete"
+        atomic_json(backup / "journal.json", journal)
+        print("Upgrade complete. Restart manually after checking the server, e.g. sudo systemctl restart minecraft")
+    except Exception:
+        print(f"ERROR: transaction {transaction} may need rollback; inspect backup {backup}", file=sys.stderr)
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def rollback(manifest_path, manifest, state, tx):
+    root = Path(manifest["server_dir"])
+    b = root / ".minecraft-update" / "backups" / tx
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}", tx) or not b.is_dir():
+        raise ValueError("Unknown transaction ID")
+    journal = json.loads((b / "journal.json").read_text())
+    before = json.loads((b / "before.json").read_text())
+    if journal["status"] not in ("complete", "applying"):
+        raise ValueError("Transaction never began applying")
+    # Refuse rollback if any current target has been subsequently changed.
+    for c in journal["changes"]:
+        base = root if c["kind"] == "paper" else root / "plugins"
+        current = base / c["new"]
+        if current.exists() and sha256(current) != c["after_sha256"]:
+            raise ValueError(f"Refusing rollback: modified file {current}")
+        prior = base / c["old"]
+        if prior.exists() and c["old"] != c["new"] and sha256(prior) != c["before_sha256"]:
+            raise ValueError(f"Refusing rollback: previous filename in use {prior}")
+        if sha256(b / c["backup"]) != c["before_sha256"]:
+            raise ValueError(f"Corrupt backup: {c['backup']}")
+    print(f"Rollback {tx}: {len(journal['changes'])} files; no automatic restart")
+    if input("Type ROLLBACK to proceed: ") != "ROLLBACK":
+        print("Canceled")
+        return
+    for c in reversed(journal["changes"]):
+        base = root if c["kind"] == "paper" else root / "plugins"
+        prior = base / c["old"]
+        if c["old"] == c["new"]:
+            temp = prior.with_name(".rollback-" + tx + "-" + prior.name)
+            shutil.copy2(b / c["backup"], temp)
+            os.replace(temp, prior)
+        elif not prior.exists():
+            shutil.copy2(b / c["backup"], prior)
+        if c["kind"] == "paper":
+            link = root / (".server.jar-rollback-" + tx)
+            os.symlink(c["old"], link)
+            os.replace(link, root / "server.jar")
+        elif c["new"] != c["old"]:
+            (base / c["new"]).unlink(missing_ok=True)
+    save_manifest(manifest_path, before["manifest"])
+    atomic_json(state_path(root), before["state"])
+    journal["status"] = "rolled_back"
+    atomic_json(b / "journal.json", journal)
+    print("Rollback complete. Restart Minecraft manually.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--manifest", type=Path, default=Path("/etc/minecraft-update/manifest.json"))
+    sub = p.add_subparsers(dest="command", required=True)
+    for command in ("check", "upgrade", "list", "adopt", "history"):
+        sub.add_parser(command)
+    for command in ("hold", "unhold"):
+        sub.add_parser(command).add_argument("plugin", help="Plugin name from 'list' (case-insensitive)")
+    beta = sub.add_parser("beta", help="Opt a plugin into or out of Modrinth beta builds")
+    beta.add_argument("plugin")
+    beta.add_argument("mode", choices=("on", "off"))
+    rb = sub.add_parser("rollback")
+    rb.add_argument("transaction", nargs="?", help="Transaction ID (default: most recent complete)")
+    a = p.parse_args()
+    manifest_path = a.manifest.resolve()
+    manifest = json.loads(manifest_path.read_text())
+    root = Path(manifest["server_dir"]).resolve()
+    if not root.is_dir() or not (root / "plugins").is_dir():
+        raise ValueError(f"Minecraft root/plugins not found: {root}")
+    lockdir = root / ".minecraft-update"
+    lockdir.mkdir(exist_ok=True)
+    with open(lockdir / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = state_load(root)
+        if a.command == "adopt":
+            adopt(manifest, state)
+        elif a.command in ("hold", "unhold"):
+            set_hold(manifest_path, manifest, a.plugin, a.command == "hold")
+        elif a.command == "beta":
+            set_beta(manifest_path, manifest, a.plugin, a.mode == "on")
+        elif a.command == "list":
+            print(f"Paper {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
+            for item in manifest["plugins"]:
+                print(f"{item['name']:<26} {item['installed']:<40} {item.get('policy','managed')}")
+        elif a.command == "history":
+            for b in sorted((lockdir / "backups").glob("*/journal.json")) if (lockdir / "backups").exists() else []:
+                j = json.loads(b.read_text())
+                print(f"{j['id']}  {j['status']}  {len(j['changes'])} changes")
+        elif a.command == "rollback":
+            tx = a.transaction
+            if not tx:
+                journals = sorted((lockdir / "backups").glob("*/journal.json"), reverse=True)
+                tx = next((json.loads(j.read_text())["id"] for j in journals if json.loads(j.read_text())["status"] == "complete"), None)
+            if not tx:
+                raise ValueError("No completed upgrade available")
+            rollback(manifest_path, manifest, state, tx)
+        else:
+            entries = plan(manifest, state)
+            for e in entries:
+                if e["kind"] in ("hold", "blocked"):
+                    print(f"{e['kind'].upper():<8} {e['name']}: {e['reason']}")
+                else:
+                    print(f"UPDATE   {e['name']}: {e['old']} -> {e['new']} ({e['version']})")
+            if not entries:
+                print("All tracked artifacts are up to date")
+            if a.command == "upgrade":
+                upgrade(manifest_path, manifest, state, entries)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, urllib.error.URLError, KeyError, json.JSONDecodeError) as e:
+        print(f"minecraft-update: {e}", file=sys.stderr)
+        sys.exit(1)
