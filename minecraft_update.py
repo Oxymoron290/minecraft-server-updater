@@ -437,23 +437,26 @@ def remove_extension(manifest_path, manifest, state, name):
     path = root / extension / filename
     if not path.is_file() or path.is_symlink():
         raise ValueError(f"Expected installed JAR missing or symlink: {path}")
+    disabled_dir_name = extension + "-disabled"
+    disabled_path = root / disabled_dir_name / filename
+    if disabled_path.exists() or disabled_path.is_symlink():
+        raise ValueError(f"Disabled destination already exists; refusing to overwrite: {disabled_path}")
     tx, backup = new_transaction(root, manifest, state)
     digest = sha256(path)
-    backup_file = "removed-" + filename
-    shutil.copy2(path, backup / backup_file)
-    if sha256(backup / backup_file) != digest:
-        raise ValueError("Removal backup checksum mismatch")
-    journal = {"id":tx,"status":"preparing","changes":[{"kind":"remove","name":plugin["name"],"old":filename,"backup":backup_file,"directory":extension,"before_sha256":digest}]}
+    journal = {"id":tx,"status":"preparing","changes":[{"kind":"remove","name":plugin["name"],"old":filename,"directory":extension,"disabled_directory":disabled_dir_name,"before_sha256":digest}]}
     atomic_json(backup / "journal.json", journal)
-    print(f"REMOVE {plugin['name']} ({filename})\nJAR backup: {backup}\nWorlds and extension configuration/data remain untouched")
-    if input("Type REMOVE to archive this JAR and unregister it: ") != "REMOVE":
+    print(f"DISABLE {plugin['name']} ({filename})\nMove to: {disabled_path}\nWorlds and extension configuration/data remain untouched")
+    if input("Type REMOVE to move this JAR to the disabled folder and unregister it: ") != "REMOVE":
         print("Canceled; installed files unchanged")
         return
     if sha256(path) != digest:
         raise ValueError("Installed JAR changed while preparing removal")
+    disabled_path.parent.mkdir(mode=0o755, exist_ok=True)
+    if disabled_path.exists() or disabled_path.is_symlink():
+        raise ValueError(f"Disabled destination appeared during confirmation: {disabled_path}")
     journal["status"] = "applying"
     atomic_json(backup / "journal.json", journal)
-    path.unlink()
+    os.replace(path, disabled_path)
     manifest["plugins"].remove(plugin)
     state.setdefault("plugins", {}).pop(plugin["name"], None)
     state.setdefault("history", []).append(tx)
@@ -461,7 +464,7 @@ def remove_extension(manifest_path, manifest, state, name):
     atomic_json(state_path(root), state)
     journal["status"] = "complete"
     atomic_json(backup / "journal.json", journal)
-    print(f"Removed {plugin['name']}; restart manually. Rollback ID: {tx}")
+    print(f"Disabled {plugin['name']} in {disabled_dir_name}; restart manually. Rollback ID: {tx}")
 
 
 def upgrade(manifest_path, manifest, state, entries):
@@ -567,8 +570,9 @@ def rollback(manifest_path, manifest, state, tx):
             prior = root / c["directory"] / c["old"]
             if prior.exists() or prior.is_symlink():
                 raise ValueError(f"Cannot restore removed JAR; path occupied: {prior}")
-            if sha256(b / c["backup"]) != c["before_sha256"]:
-                raise ValueError("Archived removed JAR checksum mismatch")
+            archived = root / c["disabled_directory"] / c["old"] if c.get("disabled_directory") else b / c["backup"]
+            if not archived.is_file() or archived.is_symlink() or sha256(archived) != c["before_sha256"]:
+                raise ValueError(f"Disabled/archived JAR missing or modified: {archived}")
             continue
         base = root if c["kind"] in ("paper", "fabric") else root / c.get("directory", "plugins")
         current = base / c["new"]
@@ -588,7 +592,10 @@ def rollback(manifest_path, manifest, state, tx):
             (root / c["directory"] / c["new"]).unlink(missing_ok=True)
             continue
         if c["kind"] == "remove":
-            shutil.copy2(b / c["backup"], root / c["directory"] / c["old"])
+            if c.get("disabled_directory"):
+                os.replace(root / c["disabled_directory"] / c["old"], root / c["directory"] / c["old"])
+            else:
+                shutil.copy2(b / c["backup"], root / c["directory"] / c["old"])
             continue
         base = root if c["kind"] in ("paper", "fabric") else root / c.get("directory", "plugins")
         prior = base / c["old"]
@@ -621,7 +628,7 @@ def main():
                 "  minecraft-update unhold Geyser     Permit Geyser upgrades\n"
                 "  minecraft-update beta Geyser on   Permit beta builds for Geyser\n"
                 "  minecraft-update add sodium       Install a compatible Modrinth mod\n"
-                "  minecraft-update remove Sodium    Archive its JAR and unregister it\n"
+                "  minecraft-update remove Sodium    Move its JAR to mods-disabled/\n"
                 "  minecraft-update history          Show prior transactions\n"
                 "  minecraft-update rollback         Restore most recent completed upgrade\n"
                 "  minecraft-update help hold        Details for one command\n"
@@ -640,7 +647,7 @@ def main():
         "unhold":"Allow installation of updates for a named plugin",
         "beta":"Allow or disallow beta builds for a named plugin",
         "add":"Install and register a compatible mod/plugin from Modrinth",
-        "remove":"Archive and unregister an installed mod/plugin (preserve data)",
+        "remove":"Disable an installed mod/plugin by moving its JAR (preserve data)",
         "rollback":"Restore files and configuration from an upgrade transaction",
     }
     for command, description in descriptions.items():
