@@ -36,6 +36,14 @@ def sha256(path):
     return h.hexdigest()
 
 
+def digest_file(path, algorithm):
+    h = hashlib.new(algorithm)
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def safe_name(name):
     if not name or name in (".", "..") or Path(name).name != name or not name.lower().endswith(".jar"):
         raise ValueError(f"Unsafe JAR name: {name!r}")
@@ -138,7 +146,31 @@ def plan(manifest, state):
         seen.add(old)
         policy = p.get("policy", "managed")
         if policy == "hold":
-            entries.append({"kind":"hold", "name":name, "reason":p.get("note", "held by policy")})
+            path = root / "plugins" / old
+            if not path.is_file() or path.is_symlink():
+                entries.append({"kind":"hold", "name":name, "reason":"installed JAR missing; no changes permitted"})
+                continue
+            releases = candidates(p, mc)
+            if not releases:
+                entries.append({"kind":"hold", "name":name, "reason":f"no qualifying {mc} release; no changes permitted"})
+                continue
+            latest = releases[0]
+            jars = [f for f in latest.get("files", []) if f.get("filename", "").lower().endswith(".jar")]
+            paper_jars = [f for f in jars if re.search(r"(?:^|[-_.])paper(?:[-_.]|$)", f["filename"].lower())]
+            selected = paper_jars if paper_jars else [f for f in jars if f.get("primary")]
+            if not selected:
+                selected = jars
+            if len(selected) != 1:
+                entries.append({"kind":"hold", "name":name, "reason":"compatible release has ambiguous JAR files; no changes permitted"})
+                continue
+            hashes = selected[0].get("hashes", {})
+            tracked = state.get("plugins", {}).get(name, {})
+            current = tracked.get("version_id") == latest["id"] and tracked.get("sha256") == sha256(path)
+            if not current:
+                current = any(digest_file(path, algo) == hashes[algo] for algo in ("sha512", "sha256", "sha1") if hashes.get(algo))
+            reason = (f"current ({latest['version_number']})" if current else
+                      f"compatible release {latest['version_number']} available (installed version may be untracked)")
+            entries.append({"kind":"hold", "name":name, "reason":reason + "; no changes permitted"})
             continue
         if policy != "managed":
             raise ValueError(f"Unknown policy {policy} for {name}")

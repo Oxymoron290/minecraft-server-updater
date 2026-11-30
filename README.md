@@ -30,6 +30,8 @@ sudo minecraft-update rollback TRANSACTION_ID
 
 `adopt` identifies currently installed Modrinth JARs using their SHA-512 hashes and records authoritative version IDs. If Modrinth does not recognize a locally built or modified JAR, the tool does not invent an installed version. Leave it held until you replace it with a known official release. `adopt` never downloads or modifies a plugin JAR.
 
+`check` also queries Modrinth for plugins on **hold**. A held plugin reports whether a compatible release exists and whether the installed JAR's published hash (or a verified tracked version) matches the latest eligible release. Where the installed release is unrecognized, the report says the installed version may be untracked rather than claiming a definite upgrade. Holds **always** prevent installation, even if an update is found. `upgrade` repeats these checks but still excludes held plugins.
+
 The `upgrade` command downloads and verifies all proposed updates **before** requesting that you type `UPGRADE`. It backs up the old JARs and manifest/state snapshots in `/opt/minecraft/server/.minecraft-update/backups/<transaction>/`. It will **not restart the server**. After upgrading, validate and restart when ready:
 
 ```bash
