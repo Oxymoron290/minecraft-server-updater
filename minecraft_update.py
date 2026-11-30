@@ -24,10 +24,14 @@ FABRIC = "https://meta.fabricmc.net/v2/versions"
 
 
 def server_type(manifest):
-    kind = manifest.get("server_type", "paper")
-    if kind not in ("paper", "fabric"):
-        raise ValueError(f"Unsupported server_type: {kind}")
-    return kind
+    if "server_type" in manifest:
+        raise ValueError("Obsolete 'server_type' key; remove it and use either 'paper' or 'fabric'")
+    kinds = [kind for kind in ("paper", "fabric") if kind in manifest]
+    if len(kinds) != 1:
+        raise ValueError("Manifest must contain exactly one configuration section: 'paper' or 'fabric'")
+    if not isinstance(manifest[kinds[0]], dict):
+        raise ValueError(f"'{kinds[0]}' configuration must be an object")
+    return kinds[0]
 
 
 def extension_dir(manifest):

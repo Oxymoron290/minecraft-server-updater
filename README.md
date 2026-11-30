@@ -2,6 +2,10 @@
 
 A conservative update manager for Debian Paper and Fabric servers. Python 3.11+ and standard library only. Uses PaperMC Fill v3, Fabric Meta v2, and Modrinth v2; has no scheduled jobs and never calls `systemctl` itself.
 
+Server type is derived exclusively from the manifest: include exactly one top-level `"paper": { ... }` or `"fabric": { ... }` object. The obsolete `server_type` key is rejected. No default server type is assumed. Existing installed manifests containing `server_type` must have that field removed before running this release.
+
+**Upgrading an already configured Fabric host:** retain your live `/etc/minecraft-update/manifest.json` because `adopt`, holds, and add/remove may have changed it since installation. Back it up, then remove only its obsolete `server_type` field (for the original manifest, `sudo sed -i '/"server_type": "fabric",/d' /etc/minecraft-update/manifest.json`). Confirm that a top-level `fabric` object remains. Install the updated script separately. Do **not** overwrite your live manifest with the sample `manifest-fabric.json` unless intentionally starting fresh.
+
 ## Fabric installation (minecrafter / Pringles)
 
 The ZIP includes `manifest-fabric.json` with all 16 JARs from the provided `/opt/minecraft/server/mods` listing. Each mod starts **held** to prevent unreviewed upgrades across Fabric dependencies. Modrinth project IDs for obscure mods are deliberately left `null`; `adopt` attempts to resolve them by the exact SHA-512 of the installed JAR, and saves confirmed project IDs to the manifest. Mods not indexed by Modrinth require manual project identification and remain held.

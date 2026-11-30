@@ -1,6 +1,5 @@
 {
   "server_dir": "/opt/minecraft/server",
-  "server_type": "fabric",
   "minecraft_version": "26.3",
   "fabric": {"enabled": true},
   "plugins": [
