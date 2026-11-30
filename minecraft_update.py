@@ -831,7 +831,7 @@ def main():
     descriptions = {
         "check":"Check Paper and all plugins, including held plugins (no installation)",
         "upgrade":"Stage verified updates and require confirmation; never restart",
-        "list":"Show active and eligible disabled JARs (hide old duplicates)",
+        "list":"Show active JARs (use --all to include eligible disabled JARs)",
         "adopt":"Reconcile active JAR filenames and project IDs using Modrinth hashes",
         "history":"List previous upgrade transactions",
         "hold":"Prevent installation of updates for a named plugin",
@@ -856,6 +856,7 @@ def main():
         installer.add_argument("--beta", action="store_true", help="Allow beta versions for this project")
         installer.add_argument("--hold", action="store_true", help="Start newly installed project on hold")
     commands["remove"].add_argument("name", help="Installed name from 'list' (quote names containing spaces)")
+    commands["list"].add_argument("--all", action="store_true", help="Also show disabled mods/plugins (excluding old duplicates)")
     commands["enable"].add_argument("name", help="Disabled name or exact JAR filename shown by 'list'")
     rb = commands["rollback"]
     rb.add_argument("transaction", nargs="?", help="Transaction ID (default: most recent complete)")
@@ -892,8 +893,9 @@ def main():
             print(f"{server_type(manifest).title()} {manifest['minecraft_version']} -> {(root / 'server.jar').readlink()}")
             for item in manifest["plugins"]:
                 print(f"{item['name']:<26} {item['installed']:<40} {item.get('policy','managed')}")
-            for item in disabled_inventory(manifest):
-                print(f"{item['name']:<26} {item['path'].name:<40} disabled")
+            if a.all:
+                for item in disabled_inventory(manifest):
+                    print(f"{item['name']:<26} {item['path'].name:<40} disabled")
         elif a.command == "history":
             for b in sorted((lockdir / "backups").glob("*/journal.json")) if (lockdir / "backups").exists() else []:
                 j = json.loads(b.read_text())
