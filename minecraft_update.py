@@ -8,17 +8,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-AGENT = "minecraft-update/1.0 (self-hosted Paper administrator)"
+AGENT = "minecraft-update/1.0 (https://github.com/Oxymoron290/minecraft-server-updater)"
 BASE = "https://api.modrinth.com/v2"
 PAPER = "https://fill.papermc.io/v3"
 FABRIC = "https://meta.fabricmc.net/v2/versions"
@@ -180,19 +183,10 @@ def paper_preference(version):
     return 0
 
 
-def plan(manifest, state):
-    root = Path(manifest["server_dir"])
+def server_release(manifest):
     mc = manifest["minecraft_version"]
     kind = server_type(manifest)
-    extension = extension_dir(manifest)
-    entries = []
-    if kind == "fabric" and manifest.get("fabric", {}).get("enabled", True):
-        symlink = root / "server.jar"
-        if not symlink.is_symlink():
-            raise ValueError("Fabric server.jar must be an existing symlink")
-        current = safe_name(os.readlink(symlink))
-        if not (root / current).is_file():
-            raise ValueError("Fabric server.jar target is missing")
+    if kind == "fabric":
         fabric_config = manifest.get("fabric", {})
         loaders = request(f"{FABRIC}/loader/{urllib.parse.quote(mc)}")
         loaders = [x.get("loader", x) for x in loaders]
@@ -207,19 +201,11 @@ def plan(manifest, state):
         if fabric_config.get("installer_version"):
             installer = fabric_config["installer_version"]
         new = safe_name(f"fabric-server-mc.{mc}-loader.{loader}-launcher.{installer}.jar")
-        if current != new:
-            entries.append({"kind":"fabric", "name":"Fabric Loader", "old":current, "new":new,
-                            "version":f"loader {loader}, launcher {installer}",
-                            "url":f"https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/{installer}/server/jar",
-                            "algorithm":"manual-sha256", "original_sha256":sha256(root / current)})
-    if kind == "paper" and manifest.get("paper", {}).get("enabled", True):
-        symlink = root / "server.jar"
-        if not symlink.is_symlink():
-            raise ValueError("server.jar must be an existing symlink; refusing to replace a real file")
-        current = os.readlink(symlink)
-        safe_name(current)
-        if not (root / current).is_file():
-            raise ValueError("server.jar symlink target is missing")
+        return {"kind":"fabric", "name":"Fabric Loader", "new":new,
+                "version":f"loader {loader}, launcher {installer}",
+                "url":f"https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/{installer}/server/jar",
+                "algorithm":"manual-sha256"}
+    else:
         builds = request(f"{PAPER}/projects/paper/versions/{urllib.parse.quote(mc)}/builds")
         if isinstance(builds, dict):
             builds = builds.get("builds", [])
@@ -234,9 +220,29 @@ def plan(manifest, state):
         if not checksum:
             raise ValueError("Paper API did not provide a SHA-256 checksum")
         name = safe_name(download.get("name", f"paper-{mc}-{b['id']}.jar"))
-        desired = {"kind":"paper", "name":"Paper", "old":current, "new":name, "version":str(b["id"]), "url":download["url"], "hash":checksum, "algorithm":"sha256"}
-        if current != name:
-            entries.append(desired)
+        return {"kind":"paper", "name":"Paper", "new":name, "version":str(b["id"]),
+                "url":download["url"], "hash":checksum, "algorithm":"sha256"}
+
+
+def plan(manifest, state):
+    root = Path(manifest["server_dir"])
+    mc = manifest["minecraft_version"]
+    kind = server_type(manifest)
+    extension = extension_dir(manifest)
+    entries = []
+    if manifest[kind].get("enabled", True):
+        symlink = root / "server.jar"
+        if not symlink.is_symlink():
+            raise ValueError("server.jar must be an existing symlink; refusing to replace a real file")
+        current = safe_name(os.readlink(symlink))
+        if not (root / current).is_file():
+            raise ValueError("server.jar symlink target is missing")
+        release = server_release(manifest)
+        if current != release["new"]:
+            release["old"] = current
+            if kind == "fabric":
+                release["original_sha256"] = sha256(root / current)
+            entries.append(release)
     seen = set()
     for p in manifest["plugins"]:
         name = p["name"]
@@ -843,6 +849,379 @@ def rollback(manifest_path, manifest, state, tx):
     print("Rollback complete. Restart Minecraft manually.")
 
 
+def init_prompt(label, default=None, choices=(), pattern=None):
+    while True:
+        value = input(f"{label}" + (f" [{default}]" if default is not None else "") + ": ").strip()
+        if not value and default is not None:
+            value = default
+        if value and (not choices or value in choices) and (not pattern or re.fullmatch(pattern, value)):
+            return value
+        print("Invalid value." + (f" Choose one of: {', '.join(choices)}." if choices else ""))
+
+
+def init_confirm(label):
+    return init_prompt(label + " (yes/no)", "no", ("yes", "no", "y", "n")) in ("yes", "y")
+
+
+def init_directory(value):
+    path = Path(value).expanduser()
+    if not path.is_absolute() or not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)):
+        raise ValueError("Use an absolute directory path containing only letters, numbers, /, _, -, and .")
+    if path.is_symlink():
+        raise ValueError(f"Select the real directory rather than a symlink: {path}")
+    path = path.resolve()
+    if path in [Path(p) for p in ("/", "/opt", "/srv", "/home", "/root", "/var", "/var/lib", "/tmp")]:
+        raise ValueError(f"Select a dedicated server subdirectory, not {path}")
+    if any(path.is_relative_to(Path(p)) for p in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp")):
+        raise ValueError(f"Server data must not be stored under a system directory: {path}")
+    return path
+
+
+def init_service_status(unit):
+    result = subprocess.run(
+        ["systemctl", "show", unit, "--property=LoadState,ActiveState,MainPID,FragmentPath,DropInPaths"],
+        text=True, capture_output=True)
+    status = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if result.returncode and status.get("LoadState") != "not-found":
+        raise ValueError(f"Cannot inspect {unit}: {result.stderr.strip() or result.stdout.strip()}")
+    if status.get("LoadState") not in ("loaded", "not-found"):
+        raise ValueError(f"Cannot safely configure {unit}: load state {status.get('LoadState')!r}")
+    if status.get("ActiveState") not in ("inactive", "failed") or status.get("MainPID", "0") != "0":
+        raise ValueError(f"Stop {unit} manually before init: sudo systemctl stop {unit}")
+    return status
+
+
+def init_check_idle(roots):
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.joinpath("comm").read_text().strip() != "java":
+                continue
+            cwd = proc.joinpath("cwd").resolve(strict=True)
+            args = proc.joinpath("cmdline").read_bytes().split(b"\0")
+            paths = [cwd]
+            if b"-jar" in args:
+                jar = Path(os.fsdecode(args[args.index(b"-jar") + 1]))
+                paths.append((cwd / jar).resolve())
+            if any(path.is_relative_to(root) for root in roots for path in paths):
+                raise ValueError(f"Java PID {proc.name} is using a selected server directory; stop it manually first")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def init_java_major(java):
+    result = subprocess.run([java, "-version"], check=True, text=True, capture_output=True)
+    match = re.search(r'version "(?:1\.)?(\d+)', result.stderr + result.stdout)
+    if not match:
+        raise ValueError(f"Cannot determine Java version from {java}")
+    return int(match[1])
+
+
+def init_write_text(path, text):
+    fd, temporary = tempfile.mkstemp(prefix=".init-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fchmod(out.fileno(), 0o644)
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def initialize(manifest_path):
+    if os.geteuid() != 0:
+        raise ValueError("Run init as root: sudo minecraft-update init")
+    if not Path("/etc/debian_version").is_file() or not Path("/run/systemd/system").is_dir():
+        raise ValueError("init requires a Debian-based host running systemd")
+    if not sys.stdin.isatty():
+        raise ValueError("init requires an interactive terminal")
+    with open("/run/lock/minecraft-update-init.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Another init is already running") from error
+        initialize_server(manifest_path.expanduser().resolve())
+
+
+def initialize_server(manifest_path):
+    print("Set up a bare Paper/Fabric server. Existing worlds and extensions are never deleted.")
+    print("Stop ALL services and manual Java processes using the source/destination before continuing.")
+    mode = init_prompt("Setup mode (fresh/adopt/migrate)", choices=("fresh", "adopt", "migrate"))
+    source = None
+    source_jar = None
+    source_kind = None
+    old_manifest = None
+    if mode != "fresh":
+        source = init_directory(init_prompt("Existing server directory", "/opt/minecraft/server"))
+        source_jar = source / safe_name(init_prompt("Existing server JAR filename", "server.jar"))
+        if not (source / "server.properties").is_file() or not source_jar.is_file():
+            raise ValueError("Existing servers must have server.properties and the selected readable server JAR")
+        with open(source_jar, "rb") as jar:
+            if jar.read(2) != b"PK":
+                raise ValueError("Selected server file is not a JAR")
+        source_kind = init_prompt("Existing server type (paper/fabric/spigot)", choices=("paper", "fabric", "spigot"))
+        kind = "paper" if source_kind == "spigot" else source_kind
+        print(f"Selected {source_kind} -> {kind}; Paper/Fabric world conversion is not supported.")
+    else:
+        kind = init_prompt("Server type (paper/fabric)", choices=("paper", "fabric"))
+    root = source if mode == "adopt" else init_directory(init_prompt("Destination server directory", "/opt/minecraft/server"))
+    if mode == "migrate" and (root.is_relative_to(source) or source.is_relative_to(root)):
+        raise ValueError("Migration source and destination must be separate, non-nested directories")
+    if mode != "adopt" and root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise ValueError(f"Destination must be absent or empty: {root}")
+    if any(manifest_path.is_relative_to(directory) for directory in (root, source) if directory):
+        raise ValueError("Keep the updater manifest outside the server/source directory")
+    if manifest_path.exists():
+        if mode == "fresh":
+            raise ValueError(f"Manifest already exists; choose adopt or migrate: {manifest_path}")
+        old_manifest = json.loads(manifest_path.read_text())
+        if Path(old_manifest["server_dir"]).resolve() != source or server_type(old_manifest) != kind:
+            raise ValueError("Existing manifest does not describe the selected source and server type; use --manifest with a different path")
+
+    versions = request("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+    default_mc = old_manifest["minecraft_version"] if old_manifest else versions["latest"]["release"] if mode == "fresh" else None
+    mc = init_prompt("Minecraft version" if mode == "fresh" else "Installed Minecraft version (must match your existing world)",
+                     default_mc, pattern=r"[A-Za-z0-9_.+-]+")
+    if old_manifest and mc != old_manifest["minecraft_version"]:
+        raise ValueError("init does not upgrade existing Minecraft versions; keep the manifest's version")
+    version = next((v for v in versions["versions"] if v["id"] == mc and v["type"] == "release"), None)
+    if version is None:
+        raise ValueError(f"No official Minecraft release metadata found for {mc}")
+    java_required = request(version["url"])["javaVersion"]["majorVersion"]
+    java_major = int(init_prompt("Java major version", str(max(25, java_required)), pattern=r"[1-9][0-9]?"))
+    if java_major < java_required:
+        raise ValueError(f"Minecraft {mc} requires at least Java {java_required}")
+    java = shutil.which("java")
+    install_java = not java or init_java_major(java) < java_major
+    if install_java and not init_confirm(f"Install openjdk-{java_major}-jre-headless using apt-get (no OS upgrade)"):
+        raise ValueError(f"Install a suitable Java runtime and rerun init (Java {java_major} or later)")
+
+    user = init_prompt("Dedicated service account", "minecraft", pattern=r"[a-z_][a-z0-9_-]{0,30}")
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        account = None
+    if account and account.pw_uid == 0:
+        raise ValueError("Minecraft must not run as root")
+    service = init_prompt("Systemd service name (without .service)", "minecraft", pattern=r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+    unit = service + ".service"
+    unit_path = Path("/etc/systemd/system") / unit
+    status = init_service_status(unit)
+    if unit_path.is_symlink() or status.get("DropInPaths"):
+        raise ValueError(f"Review/remove unit symlinks or drop-in overrides manually before configuring {unit}")
+    if status["LoadState"] == "loaded" and not init_confirm(f"Back up and REPLACE the existing {unit}"):
+        print("Canceled; existing service and server untouched.")
+        return
+    init_check_idle([directory for directory in (source, root) if directory])
+    if source:
+        for path in source.rglob("*"):
+            if path.is_symlink():
+                if not path.resolve().is_relative_to(source):
+                    raise ValueError(f"External symlink is not supported by init's backup/migration: {path}")
+                if mode == "migrate" and Path(os.readlink(path)).is_absolute():
+                    raise ValueError(f"Convert absolute symlink to a relative symlink before migration: {path}")
+
+    xms = init_prompt("Initial heap (-Xms)", "2G", pattern=r"[1-9][0-9]*[MG]")
+    xmx = init_prompt("Maximum heap (-Xmx)", "10G" if kind == "paper" else "4G", pattern=r"[1-9][0-9]*[MG]")
+    heap_mb = lambda value: int(value[:-1]) * (1024 if value[-1] == "G" else 1)
+    if heap_mb(xms) > heap_mb(xmx):
+        raise ValueError("Initial heap must not exceed maximum heap")
+    memory = re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.MULTILINE)
+    if memory and heap_mb(xmx) + 1024 > int(memory[1]) // 1024:
+        if not init_confirm("Heap leaves less than 1 GiB for the OS (or exceeds RAM). Continue anyway"):
+            print("Canceled; rerun init with a smaller heap.")
+            return
+    properties = {}
+    if mode == "fresh":
+        port = int(init_prompt("Java server port", "25565", pattern=r"[0-9]{1,5}"))
+        players = int(init_prompt("Maximum players", "20", pattern=r"[1-9][0-9]{0,4}"))
+        if not 1 <= port <= 65535:
+            raise ValueError("Server port must be between 1 and 65535")
+        properties = {
+            "server-port":str(port),
+            "level-name":init_prompt("World folder name", "world", pattern=r"[A-Za-z0-9][A-Za-z0-9_.-]*"),
+            "motd":init_prompt("Server MOTD", "A Minecraft Server"),
+            "max-players":str(players),
+            "gamemode":init_prompt("Game mode", "survival", ("survival", "creative", "adventure", "spectator")),
+            "difficulty":init_prompt("Difficulty", "normal", ("peaceful", "easy", "normal", "hard")),
+            "online-mode":"true", "enable-rcon":"false",
+            "white-list":"true" if init_confirm("Require a whitelist (edit whitelist.json before players connect)") else "false",
+        }
+    else:
+        print("Existing server.properties, worlds, ops/whitelist, RCON settings, and extension files will be preserved.")
+        print("Confirm that the selected Minecraft version matches the installed server; no world downgrade/upgrade is performed.")
+    print("Minecraft EULA: https://aka.ms/MinecraftEULA")
+    if input("Type I AGREE to accept the Minecraft EULA: ").strip() != "I AGREE":
+        print("Canceled; EULA not accepted.")
+        return
+    enable = init_confirm("Enable the service at boot (already-enabled units stay enabled)")
+    start = init_confirm("Start the server after setup")
+    manifest = json.loads(json.dumps(old_manifest)) if old_manifest else {
+        "server_dir":str(root), "minecraft_version":mc,
+        kind:{"enabled":True, **({"channel":"STABLE"} if kind == "paper" else {})}, "plugins":[],
+    }
+    manifest["server_dir"] = str(root)
+    download = mode == "fresh" or source_kind == "spigot"
+    release = server_release(manifest) if download else None
+    if not old_manifest and source:
+        active = source / extension_dir(manifest)
+        for path in sorted(active.glob("*.jar")):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Resolve extension symlinks/non-files manually before init: {path}")
+            manifest["plugins"].append({"name":path.stem, "project":None, "installed":safe_name(path.name), "policy":"hold"})
+    transaction = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    backup = (root.parent / "backups").resolve() / ("init-" + transaction)
+    if backup.is_relative_to(root) or (source and backup.is_relative_to(source)):
+        raise ValueError("Backup directory must be outside both server directories")
+    print(f"\nPlan: {mode} {kind} {mc}, {root}, user {user}, heap {xms}/{xmx}")
+    print(f"Manifest: {manifest_path}\nService: {unit_path}\nBackup/journal: {backup}")
+    print(f"Java: {'install OpenJDK ' + str(java_major) if install_java else java}; enable at boot: {enable}; start now: {start}")
+    print("All files within the destination server directory will be owned by the service account.")
+    if mode == "migrate":
+        print(f"The source {source} will be copied, not deleted. Never start both copies.")
+    if release:
+        print(f"Download: {release['new']} ({release['version']})")
+    if input("Type INIT to apply this plan: ").strip() != "INIT":
+        print("Canceled; server files untouched.")
+        return
+
+    with contextlib.ExitStack() as stack:
+        if source:
+            lockdir = source / ".minecraft-update"
+            lockdir.mkdir(exist_ok=True)
+            lock = stack.enter_context(open(lockdir / "lock", "w"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        init_service_status(unit)
+        init_check_idle([directory for directory in (source, root) if directory])
+        stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="minecraft-init-")))
+        staged_jar = stage / "server.jar"
+        if release:
+            if kind == "fabric":
+                digest = fetch_fabric_launcher(release["url"], staged_jar)
+                print(f"Fabric launcher SHA-256: {digest}")
+                print("Two matching downloads; Fabric publishes no independent checksum for this launcher.")
+                if input("Type the full SHA-256 above to approve this launcher: ").strip() != digest:
+                    raise ValueError("Fabric launcher not approved; server files untouched")
+            else:
+                fetch_file(release["url"], staged_jar, release["hash"], release["algorithm"])
+            jar_name = release["new"]
+        else:
+            shutil.copyfile(source_jar, staged_jar)
+            jar_name = safe_name(f"{kind}-adopted-mc.{mc}-{sha256(staged_jar)[:12]}.jar")
+        if install_java:
+            subprocess.run(["apt-get", "update"], check=True)
+            subprocess.run(["apt-get", "install", "-y", f"openjdk-{java_major}-jre-headless"], check=True)
+            files = subprocess.run(["dpkg-query", "-L", f"openjdk-{java_major}-jre-headless"],
+                                   check=True, text=True, capture_output=True).stdout.splitlines()
+            java = next((file for file in files if file.endswith("/bin/java") and Path(file).is_file()), None)
+            if not java or init_java_major(java) < java_major:
+                raise ValueError("Installed Java runtime could not be verified")
+        java = str(Path(java).resolve())
+        if not re.fullmatch(r"/[A-Za-z0-9_./+-]+", java):
+            raise ValueError("Java executable path cannot safely be used in the generated service")
+        backup.mkdir(parents=True, mode=0o700)
+        journal = {"id":transaction, "status":"backing_up", "mode":mode, "source":str(source) if source else None,
+                   "destination":str(root), "manifest":str(manifest_path), "service":unit}
+        atomic_json(backup / "init.json", journal)
+        try:
+            if source:
+                print("Creating full server backup (including worlds and extension data)...")
+                with tarfile.open(backup / "server.tar.gz", "w:gz") as archive:
+                    archive.add(source, arcname="server")
+            if manifest_path.exists():
+                shutil.copy2(manifest_path, backup / "manifest.json")
+            if status.get("FragmentPath"):
+                shutil.copy2(status["FragmentPath"], backup / "service.original")
+                journal["original_service_path"] = status["FragmentPath"]
+            init_service_status(unit)
+            init_check_idle([directory for directory in (source, root) if directory])
+            if mode != "adopt" and root.exists() and (not root.is_dir() or any(root.iterdir())):
+                raise ValueError(f"Destination is no longer empty: {root}")
+            journal["status"] = "applying"
+            atomic_json(backup / "init.json", journal)
+            if account is None:
+                subprocess.run(["useradd", "--system", "--user-group", "--home-dir", str(root.parent),
+                                "--no-create-home", "--shell", "/usr/sbin/nologin", user], check=True)
+                account = pwd.getpwnam(user)
+            if mode == "migrate":
+                shutil.copytree(source, root, symlinks=True, dirs_exist_ok=True,
+                                ignore=lambda directory, names: {".minecraft-update"} if Path(directory) == source else set())
+                for path in root.rglob("*"):
+                    if path.is_symlink():
+                        original = source / path.relative_to(root)
+                        target = root / original.resolve().relative_to(source)
+                        path.unlink()
+                        os.symlink(os.path.relpath(target, path.parent), path)
+            else:
+                root.mkdir(parents=True, exist_ok=True)
+            if mode != "adopt":
+                lockdir = root / ".minecraft-update"
+                lockdir.mkdir(exist_ok=True)
+                lock = stack.enter_context(open(lockdir / "lock", "w"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if mode == "migrate":
+                    migrated_state = state_load(source)
+                    migrated_state["history"] = []
+                    atomic_json(state_path(root), migrated_state)
+            (root / extension_dir(manifest)).mkdir(exist_ok=True)
+            (root / (extension_dir(manifest) + "-disabled")).mkdir(exist_ok=True)
+            destination = root / jar_name
+            if destination.exists():
+                if destination.is_symlink() or sha256(destination) != sha256(staged_jar):
+                    raise ValueError(f"Refusing to overwrite an unrelated JAR: {destination}")
+            else:
+                with open(staged_jar, "rb") as src, open(destination, "xb") as out:
+                    shutil.copyfileobj(src, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                destination.chmod(0o644)
+            temporary_link = root / (".server.jar-init-" + transaction)
+            os.symlink(jar_name, temporary_link)
+            os.replace(temporary_link, root / "server.jar")
+            if properties:
+                text = "".join(f"{key}={json.dumps(value, ensure_ascii=True)[1:-1]}\n" for key, value in properties.items())
+                init_write_text(root / "server.properties", text)
+            init_write_text(root / "eula.txt", "eula=true\n")
+            for directory, dirs, files in os.walk(root, followlinks=False):
+                for path in [Path(directory), *(Path(directory) / name for name in dirs + files)]:
+                    os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
+            for flag, path in (("-w", root), ("-r", root / "server.jar"), ("-x", java)):
+                accessible = subprocess.run(["runuser", "-u", user, "--", "test", flag, str(path)])
+                if accessible.returncode:
+                    raise ValueError(f"Service account {user} cannot access {path}; review parent-directory permissions")
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            save_manifest(manifest_path, manifest)
+            init_write_text(unit_path, (
+                "[Unit]\nDescription=Minecraft " + kind.title() + " server\nAfter=network-online.target\nWants=network-online.target\n\n"
+                "[Service]\nType=simple\n"
+                f"User={user}\nGroup={account.pw_gid}\nWorkingDirectory={root}\n"
+                f"ExecStart={java} -Xms{xms} -Xmx{xmx} -jar {root}/server.jar nogui\n"
+                "Restart=on-failure\nRestartSec=10\nTimeoutStopSec=180\nKillSignal=SIGINT\nSuccessExitStatus=0 130 143\n"
+                "UMask=0027\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=full\n\n"
+                "[Install]\nWantedBy=multi-user.target\n"))
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+            if enable:
+                subprocess.run(["systemctl", "enable", unit], check=True)
+            if start:
+                subprocess.run(["systemctl", "start", unit], check=True)
+                subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True)
+            journal["status"] = "complete"
+            atomic_json(backup / "init.json", journal)
+        finally:
+            if journal["status"] != "complete":
+                print(f"Setup incomplete; inspect {backup / 'init.json'} and backups before retrying.", file=sys.stderr)
+                print("Java/account installation may persist. Do not start Minecraft until the partial setup is reviewed.", file=sys.stderr)
+    print(f"Setup complete. Manifest: {manifest_path}; backup/journal: {backup}")
+    if source and not old_manifest:
+        print("Existing extension JARs were registered on hold. Run adopt to resolve their Modrinth identities.")
+    print("No plugins/mods, firewall rules, router forwarding, RCON tools, or scheduled backups were installed.")
+    if not start:
+        print(f"Start manually when ready: sudo systemctl start {unit}")
+    print(f"Review startup/world generation: sudo journalctl -u {unit} -n 100 --no-pager")
+
+
 def main():
     p = argparse.ArgumentParser(
         description="Manage PaperMC and Modrinth plugin updates without automatic restarts.",
@@ -850,6 +1229,7 @@ def main():
                 "  minecraft-update check             Check all plugins, including holds\n"
                 "  minecraft-update upgrade           Download, verify, back up and confirm\n"
                 "  minecraft-update update            Update this tool from GitHub main\n"
+                "  minecraft-update init              Set up or adopt a Debian Minecraft server\n"
                 "  minecraft-update hold Geyser       Prevent Geyser upgrades\n"
                 "  minecraft-update unhold Geyser     Permit Geyser upgrades\n"
                 "  minecraft-update beta Geyser on   Permit beta builds for Geyser\n"
@@ -869,6 +1249,7 @@ def main():
         "check":"Check Paper and all plugins, including held plugins (no installation)",
         "upgrade":"Stage verified updates and require confirmation; never restart",
         "update":"Update this tool from GitHub main without changing Minecraft or its manifest",
+        "init":"Interactively install, adopt, or migrate a Paper/Fabric server on Debian",
         "list":"Show active JARs (use --all to include eligible disabled JARs)",
         "adopt":"Reconcile active JAR filenames and project IDs using Modrinth hashes",
         "history":"List previous upgrade transactions",
@@ -906,6 +1287,9 @@ def main():
         return
     if a.command == "update":
         update_self()
+        return
+    if a.command == "init":
+        initialize(a.manifest)
         return
     manifest_path = a.manifest.resolve()
     manifest = json.loads(manifest_path.read_text())
@@ -965,6 +1349,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, urllib.error.URLError, KeyError, json.JSONDecodeError) as e:
+    except (ValueError, OSError, urllib.error.URLError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError, EOFError) as e:
         print(f"minecraft-update: {e}", file=sys.stderr)
         sys.exit(1)

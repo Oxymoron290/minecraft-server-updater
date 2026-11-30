@@ -1,6 +1,6 @@
 # minecraft-update
 
-A conservative update manager for Debian Paper and Fabric servers. Python 3.11+ and standard library only. Uses PaperMC Fill v3, Fabric Meta v2, and Modrinth v2; has no scheduled jobs and never calls `systemctl` itself.
+A conservative update manager and interactive installer for Debian Paper and Fabric servers. Python 3.11+ and standard library only. Uses PaperMC Fill v3, Fabric Meta v2, and Modrinth v2. There are no scheduled jobs. Only the explicit `init` command manages systemd; normal update/extension commands never start, stop, or restart Minecraft.
 
 Server type is derived exclusively from the manifest: include exactly one top-level `"paper": { ... }` or `"fabric": { ... }` object. The obsolete `server_type` key is rejected. No default server type is assumed. Existing installed manifests containing `server_type` must have that field removed before running this release.
 
@@ -38,7 +38,76 @@ On Debian with Python 3.11+ and `curl` installed, run this one-liner to download
 (set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/Oxymoron290/minecraft-server-updater/main/minecraft_update.py -o "$tmp"; python3 -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_bytes(), "minecraft_update.py", "exec")' "$tmp"; sudo install -d -m 755 /opt/minecraft-update; sudo install -o root -g root -m 755 "$tmp" /opt/minecraft-update/minecraft_update.py; if [ ! -e /usr/local/bin/minecraft-update ] && [ ! -L /usr/local/bin/minecraft-update ]; then sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update; elif [ "$(readlink -f /usr/local/bin/minecraft-update)" != /opt/minecraft-update/minecraft_update.py ]; then printf '%s\n' 'CLI installed, but /usr/local/bin/minecraft-update already points elsewhere; inspect it before changing it.' >&2; exit 1; fi)
 ```
 
-This installs **only the script**, not a manifest. Existing manifests are untouched. For a new host, configure `/etc/minecraft-update/manifest.json` from the appropriate `manifest-paper.json` or `manifest-fabric.json` sample before using Minecraft-management commands. There is no `init` command yet. `help` and `update` work without a manifest.
+This installs **only the script**, not a manifest. Existing manifests are untouched. If `curl` is missing, install it with `sudo apt-get update && sudo apt-get install curl`. Then run `sudo minecraft-update init` to set up a server and create its manifest. `help`, `update`, and `init` work without a manifest.
+
+### Initialize a server
+
+```bash
+sudo minecraft-update init
+```
+
+`init` requires an interactive terminal, root privileges, and a Debian-based host already running systemd. The installed CLI remains a single Python script; no repository clone or sample manifests are needed.
+
+The wizard offers three modes:
+
+| Mode | Behavior |
+| --- | --- |
+| `fresh` | Install a bare Paper or Fabric server into a new/empty directory. Refuses an existing manifest or nonempty destination. |
+| `adopt` | Configure an existing Paper/Fabric server in place, or switch an existing Spigot server to Paper at the **same Minecraft version**. |
+| `migrate` | Copy an existing server to a separate new/empty directory (default `/opt/minecraft/server`), retaining the source. Supports Spigot-to-Paper at the same Minecraft version, too. |
+
+It prompts for:
+
+- Paper or Fabric (or the existing server's current type), source/destination paths, and an existing JAR filename if adopting/migrating.
+- Minecraft release version, verified against Mojang's release metadata. For existing servers, enter the **installed version**, not a desired upgrade version. An existing updater manifest's version cannot be changed during init.
+- Java major version (default at least 25 and at least Mojang's requirement). A suitable installed Java is reused; otherwise, installing the selected Debian `openjdk-N-jre-headless` package requires permission. It does not add repositories, change Debian releases, or run a general OS upgrade. Older Minecraft/extension combinations may require a particular Java version; select it deliberately.
+- Dedicated service account (`minecraft` by default), systemd service name (`minecraft`), and heap sizes (`2G` initial; `10G` maximum for Paper, `4G` for Fabric). Leave RAM for the OS and other services.
+- For fresh installations: world folder, MOTD, port (`25565`), player limit, game mode, difficulty, and optional whitelist. Online authentication stays enabled; RCON stays disabled.
+- Explicit Minecraft EULA acceptance, separate boot-enable/start choices (both default **no**), and a final literal `INIT` confirmation.
+
+The default layout mirrors the existing hosts:
+
+```text
+/opt/minecraft/server/
+  server.jar -> <versioned-server>.jar
+  server.properties
+  eula.txt
+  plugins/ and plugins-disabled/    # Paper
+  mods/ and mods-disabled/          # Fabric
+/opt/minecraft/backups/init-<id>/
+/etc/minecraft-update/manifest.json
+/etc/systemd/system/minecraft.service
+```
+
+The wizard creates a non-login service account if needed, gives it ownership of the server directory, and pins the generated unit to the selected Java executable. The unit runs Java directly with `nogui`, graceful SIGINT shutdown, a three-minute stop timeout, and restart-on-failure. It never runs Minecraft as root. The unit is newly generated, not a reconstruction of historical service-file contents.
+
+Fresh/Spigot-to-Paper downloads reuse the updater's release selection and verification: latest **stable** Paper build for the explicitly selected game version with published SHA-256; stable Fabric loader/installer with two matching launcher downloads and explicit approval of the displayed SHA-256. Fabric's double-download check is **not** an independent vendor signature. Same-type adoption/migration keeps the selected installed JAR rather than upgrading it. `server.jar` is normalized to an updater-compatible relative symlink.
+
+No sample plugin/mod preset is installed. Fresh manifests start with an empty extension list. Existing properties, worlds, ops/whitelist, RCON settings, and extension files are preserved. Existing manifests keep their holds, project IDs, and tracked configuration (only `server_dir` changes on migration). Without a manifest, existing active extension JARs are registered **held** with unresolved project IDs; run `adopt` afterward to identify them, review the results, and selectively unhold.
+
+#### Existing-server safeguards and recovery
+
+- Stop the existing service and any manually started Java instance **yourself** before running init. Init refuses active services and Java processes detected using the selected directories; it never stops them for you. Keep them stopped throughout backup/setup.
+- An existing service can only be replaced after explicit confirmation. Masked/symlinked units and drop-in overrides require manual review first. Choose the actual existing service name so it cannot later start an old copy unexpectedly.
+- Before changing an existing server, init creates a **full** `server.tar.gz` backup, plus copies of any manifest and service unit, under `<destination-parent>/backups/init-<id>/`. Ensure sufficient space for both the backup and, when migrating, a second server copy. External symlinks are refused; migration additionally requires relative symlinks so they cannot point back to the source.
+- `migrate` leaves the original server directory in place. Never run both copies. Old updater journals remain in the original and the full backup; the destination starts a new updater history while retaining tracked extension versions, avoiding rollback snapshots pointing at the old location.
+- Paper/Spigot-to-Fabric, Fabric-to-Paper, world dimension conversion, game-version upgrades/downgrades, arbitrary world imports, and restoration from old archives are **not** automated.
+- Boot-enable defaults to no, but an existing enabled service remains enabled. Start defaults to no. If startup is requested, init checks that systemd reports the unit active; this is **not** a guarantee that world generation or plugin loading has finished. Review the journal.
+- Every run records `init.json` in its backup directory. Failed setup is not automatically rolled back; inspect the recorded phase and backup before retrying. Java/package/account changes may persist. Minecraft's `rollback` command handles JAR/extension transactions, **not** init. To recover, keep the service stopped and restore the server archive, original manifest, and original unit as appropriate; reload systemd after restoring a unit. Do not extract an archive over a running server.
+
+Init does not open firewall/router ports, install RCON clients, change DNS/network settings, grant operator permissions, configure plugin-specific settings, or schedule world backups. Review those separately. A non-default directory must be traversable by the service account; init does not relax permissions on personal home directories.
+
+After setup, for example:
+
+```bash
+sudo minecraft-update list
+sudo minecraft-update adopt      # Useful for an existing server's held extensions
+sudo minecraft-update check
+sudo systemctl start minecraft  # If you chose not to start during init
+sudo journalctl -u minecraft -n 100 --no-pager
+```
+
+For a separate manifest, place the global option before the subcommand: `sudo minecraft-update --manifest /etc/minecraft-update/another.json init`. The wizard also lets you select a separate service, directory, and port.
 
 ### Update the updater
 
