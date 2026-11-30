@@ -30,6 +30,30 @@ The launcher updater retains the Minecraft version at `26.3`, chooses stable Fab
 
 ## Install on the Minecraft host
 
+### Install directly from GitHub
+
+On Debian with Python 3.11+ and `curl` installed, run this one-liner to download, syntax-check, and install the CLI (no GitHub token or Git required):
+
+```bash
+(set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/Oxymoron290/minecraft-server-updater/main/minecraft_update.py -o "$tmp"; python3 -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_bytes(), "minecraft_update.py", "exec")' "$tmp"; sudo install -d -m 755 /opt/minecraft-update; sudo install -o root -g root -m 755 "$tmp" /opt/minecraft-update/minecraft_update.py; if [ ! -e /usr/local/bin/minecraft-update ] && [ ! -L /usr/local/bin/minecraft-update ]; then sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update; elif [ "$(readlink -f /usr/local/bin/minecraft-update)" != /opt/minecraft-update/minecraft_update.py ]; then printf '%s\n' 'CLI installed, but /usr/local/bin/minecraft-update already points elsewhere; inspect it before changing it.' >&2; exit 1; fi)
+```
+
+This installs **only the script**, not a manifest. Existing manifests are untouched. For a new host, configure `/etc/minecraft-update/manifest.json` from the appropriate `manifest-paper.json` or `manifest-fabric.json` sample before using Minecraft-management commands. There is no `init` command yet. `help` and `update` work without a manifest.
+
+### Update the updater
+
+After pushing changes to this repository's `main` branch, run on each host:
+
+```bash
+sudo minecraft-update update
+```
+
+`update` updates **this tool**; `upgrade` updates **Minecraft and its extensions**. Self-update resolves the latest `main` commit through GitHub's API, downloads the script from that exact commit over HTTPS, and syntax-checks it with the running Python interpreter before atomically replacing the installed file. It follows the CLI symlink, preserves the installed file's ownership and permissions, and leaves the current file intact if download, validation, or replacement fails. Identical content is not reinstalled. The new code runs on the next invocation.
+
+Self-update does not change manifests, mods/plugins, worlds, or services, and does not prompt for confirmation. It requires write access to the script's directory (normally via `sudo`), trusts code published to this repository's `main` branch, and uses the public GitHub API without authentication, so API rate limits may apply. It does not create an updater backup; Minecraft's `rollback` command does not undo self-updates.
+
+### Manual installation with a manifest
+
 Copy this directory to the Linux host (e.g. `scp -r minecraft-update oxymoron@minecraft:/tmp/`). Then, on the Linux host:
 
 ```bash
@@ -93,7 +117,7 @@ Rollback restores previous JARs and the prior manifest/state (again requiring a 
 - `GeyserUpdater` and `Geyser` start `hold`. Your spreadsheet calls the updater 'floodgate', but its project ID is for the Geyser updater, **not Floodgate**. To switch Geyser management to this CLI, remove the GeyserUpdater JAR, restart Minecraft, then run `sudo minecraft-update beta Geyser on`, `sudo minecraft-update unhold Geyser`, and `sudo minecraft-update adopt`. Geyser's Modrinth releases (including version ID `oZDkECAI`) are tagged **beta**, even though they declare Paper and Minecraft 26.3 support. Only Geyser is opted into betas by default in the bundled manifest.
 - Plugin dependency metadata is checked for required Modrinth projects; **plugin compatibility cannot be guaranteed from metadata alone**. Check upstream changelogs, especially for coordinated Multiverse/WorldEdit/WorldGuard upgrades.
 - The manifest lists 14 plugins by their supplied Modrinth IDs. Plugins installed on disk but not listed are left alone.
-- `check` is read-only except for creation of the updater's lock directory/file. The updater doesn't update itself.
+- `check` is read-only except for creation of the updater's lock directory/file. Only the explicit `update` command updates the updater itself.
 - Running `upgrade` as root may produce root-owned JAR files; this is normally fine for read-only loading. Adjust ownership if your service account needs to manage those files.
 - This first release uses a transaction journal and backups, but a crash midway through applying multiple JARs can leave a partial update. Do not restart Minecraft after an interrupted update; inspect `history`, then rollback the `applying` transaction explicitly.
 - The updater backs up and atomically replaces JARs even if the upstream reuses the same filename (such as `Geyser-Spigot.jar`). It refuses unrelated files colliding with a *different* destination name.

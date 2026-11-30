@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import urllib.error
@@ -21,6 +22,41 @@ AGENT = "minecraft-update/1.0 (self-hosted Paper administrator)"
 BASE = "https://api.modrinth.com/v2"
 PAPER = "https://fill.papermc.io/v3"
 FABRIC = "https://meta.fabricmc.net/v2/versions"
+REPOSITORY = "Oxymoron290/minecraft-server-updater"
+
+
+def update_self():
+    target = Path(__file__).resolve()
+    current = target.stat()
+    revision = request(f"https://api.github.com/repos/{REPOSITORY}/commits/main")["sha"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("GitHub did not return a valid commit SHA")
+    url = f"https://raw.githubusercontent.com/{REPOSITORY}/{revision}/minecraft_update.py"
+    req = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    with urllib.request.urlopen(req, timeout=90) as response:
+        source = response.read()
+    if not source.strip():
+        raise ValueError("Downloaded updater is empty")
+    try:
+        compile(source, str(target), "exec")
+    except (SyntaxError, ValueError) as error:
+        raise ValueError(f"Downloaded updater is not valid Python: {error}") from error
+    if source == target.read_bytes():
+        print(f"Updater is already up to date (commit {revision})")
+        return
+    fd, temporary = tempfile.mkstemp(prefix=".minecraft-update-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(source)
+            out.flush()
+            os.fchown(out.fileno(), current.st_uid, current.st_gid)
+            os.fchmod(out.fileno(), stat.S_IMODE(current.st_mode))
+            os.fsync(out.fileno())
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    print(f"Updated {target} to commit {revision}; new code takes effect on the next invocation")
 
 
 def server_type(manifest):
@@ -813,6 +849,7 @@ def main():
         epilog=("Examples:\n"
                 "  minecraft-update check             Check all plugins, including holds\n"
                 "  minecraft-update upgrade           Download, verify, back up and confirm\n"
+                "  minecraft-update update            Update this tool from GitHub main\n"
                 "  minecraft-update hold Geyser       Prevent Geyser upgrades\n"
                 "  minecraft-update unhold Geyser     Permit Geyser upgrades\n"
                 "  minecraft-update beta Geyser on   Permit beta builds for Geyser\n"
@@ -831,6 +868,7 @@ def main():
     descriptions = {
         "check":"Check Paper and all plugins, including held plugins (no installation)",
         "upgrade":"Stage verified updates and require confirmation; never restart",
+        "update":"Update this tool from GitHub main without changing Minecraft or its manifest",
         "list":"Show active JARs (use --all to include eligible disabled JARs)",
         "adopt":"Reconcile active JAR filenames and project IDs using Modrinth hashes",
         "history":"List previous upgrade transactions",
@@ -865,6 +903,9 @@ def main():
     a = p.parse_args()
     if a.command == "help":
         (commands[a.topic] if a.topic else p).print_help()
+        return
+    if a.command == "update":
+        update_self()
         return
     manifest_path = a.manifest.resolve()
     manifest = json.loads(manifest_path.read_text())
