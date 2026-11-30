@@ -1,197 +1,369 @@
 # minecraft-update
 
-A conservative update manager and interactive installer for Debian Paper and Fabric servers. Python 3.11+ and standard library only. Uses PaperMC Fill v3, Fabric Meta v2, and Modrinth v2. There are no scheduled jobs. Only the explicit `init` command manages systemd; normal update/extension commands never start, stop, or restart Minecraft.
+An interactive installer and conservative update manager for **Paper** and **Fabric** Minecraft servers on Debian.
 
-Server type is derived exclusively from the manifest: include exactly one top-level `"paper": { ... }` or `"fabric": { ... }` object. The obsolete `server_type` key is rejected. No default server type is assumed. Existing installed manifests containing `server_type` must have that field removed before running this release.
+Set up a server, manage Modrinth plugins and mods, review updates before applying them, and roll back JAR changes. The CLI is a single Python script with **no third-party Python dependencies**.
 
-**Upgrading an already configured Fabric host:** retain your live `/etc/minecraft-update/manifest.json` because `adopt`, holds, and add/remove may have changed it since installation. Back it up, then remove only its obsolete `server_type` field (for the original manifest, `sudo sed -i '/"server_type": "fabric",/d' /etc/minecraft-update/manifest.json`). Confirm that a top-level `fabric` object remains. Install the updated script separately. Do **not** overwrite your live manifest with the sample `manifest-fabric.json` unless intentionally starting fresh.
+> **You control restarts.** Update and extension commands never start, stop, or restart Minecraft. Only the interactive `init` wizard can configure systemd and, with your permission, start the server.
 
-## Fabric installation (minecrafter / Pringles)
+## Contents
 
-The ZIP includes `manifest-fabric.json` with all 16 JARs from the provided `/opt/minecraft/server/mods` listing. Each mod starts **held** to prevent unreviewed upgrades across Fabric dependencies. Modrinth project IDs for obscure mods are deliberately left `null`; `adopt` attempts to resolve them by the exact SHA-512 of the installed JAR, and saves confirmed project IDs to the manifest. Mods not indexed by Modrinth require manual project identification and remain held.
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Server setup](#server-setup)
+- [Everyday usage](#everyday-usage)
+- [Command reference](#command-reference)
+- [Configuration](#configuration)
+- [Backups and recovery](#backups-and-recovery)
+- [Updating the CLI](#updating-the-cli)
+- [Safety and limitations](#safety-and-limitations)
+- [Contributing](#contributing)
+- [License](#license)
 
-Upload the extracted folder to `minecrafter` (rather than `minecraft`), then on `minecrafter`:
+## Requirements
+
+- Debian-based Linux with **Python 3.11 or newer**.
+- `curl` for the initial download; Git and a GitHub token are not required.
+- A Java runtime compatible with your Minecraft version.
+- Network access to GitHub, Mojang, PaperMC, Fabric, and Modrinth as needed.
+- Root privileges and a running systemd instance for `init`.
+
+The setup wizard can install a Debian OpenJDK package with your permission. It does not add package repositories or upgrade your Debian release.
+
+## Installation
+
+Install the prerequisites:
 
 ```bash
-sudo install -d -m 755 /opt/minecraft-update /etc/minecraft-update
-sudo install -m 755 /tmp/minecraft-update/minecraft_update.py /opt/minecraft-update/minecraft_update.py
-sudo install -m 644 /tmp/minecraft-update/manifest-fabric.json /etc/minecraft-update/manifest.json
-sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update
-sudo minecraft-update list
-sudo minecraft-update adopt
-sudo minecraft-update check
+sudo apt-get update
+sudo apt-get install python3 curl
+python3 --version
 ```
 
-Inspect any `UNRECOGNIZED` or `MISMATCH` results before unholding. To allow a particular mod, run `sudo minecraft-update unhold 'Fabric API'`, then `check` and `upgrade`. Holds only block installation; they do not stop the updater from checking recognized mods. **Fabric loader** upgrades are checked independently of mod holds, so review compatibility before confirming an upgrade. The existing `server.jar` symlink is updated to the new launcher JAR, but Minecraft is **never restarted automatically**.
-
-The Fabric Meta-generated launcher JAR has no vendor-published download checksum. For that one artifact, the program downloads twice and compares SHA-256 hashes, displays the hash for operator review, and requires confirmation before activation. This detects inconsistent transfers but **is not equivalent to an independent vendor-signed checksum**. Modrinth mod JARs use their published SHA-512 checksums.
-
-The launcher updater retains the Minecraft version at `26.3`, chooses stable Fabric loader and installer versions, and never upgrades the game version automatically. The `fabric.loader_version` and `fabric.installer_version` fields may pin those versions when needed. Neither Minecraft worlds nor plugin/mod data are included in the JAR rollback snapshot. Back them up separately.
-
-## Install on the Minecraft host
-
-### Install directly from GitHub
-
-On Debian with Python 3.11+ and `curl` installed, run this one-liner to download, syntax-check, and install the CLI (no GitHub token or Git required):
+Download, syntax-check, and install the CLI:
 
 ```bash
-(set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/Oxymoron290/minecraft-server-updater/main/minecraft_update.py -o "$tmp"; python3 -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_bytes(), "minecraft_update.py", "exec")' "$tmp"; sudo install -d -m 755 /opt/minecraft-update; sudo install -o root -g root -m 755 "$tmp" /opt/minecraft-update/minecraft_update.py; if [ ! -e /usr/local/bin/minecraft-update ] && [ ! -L /usr/local/bin/minecraft-update ]; then sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update; elif [ "$(readlink -f /usr/local/bin/minecraft-update)" != /opt/minecraft-update/minecraft_update.py ]; then printf '%s\n' 'CLI installed, but /usr/local/bin/minecraft-update already points elsewhere; inspect it before changing it.' >&2; exit 1; fi)
+(
+    set -eu
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+
+    curl --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' \
+        https://raw.githubusercontent.com/Oxymoron290/minecraft-server-updater/main/minecraft_update.py \
+        -o "$tmp"
+
+    python3 -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_bytes(), "minecraft_update.py", "exec")' "$tmp"
+
+    sudo install -d -m 755 /opt/minecraft-update
+    sudo install -o root -g root -m 755 \
+        "$tmp" /opt/minecraft-update/minecraft_update.py
+
+    if [ ! -e /usr/local/bin/minecraft-update ] && [ ! -L /usr/local/bin/minecraft-update ]; then
+        sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update
+    elif [ "$(readlink -f /usr/local/bin/minecraft-update)" != /opt/minecraft-update/minecraft_update.py ]; then
+        printf '%s\n' 'CLI installed, but /usr/local/bin/minecraft-update points elsewhere; inspect it before changing it.' >&2
+        exit 1
+    fi
+)
 ```
 
-This installs **only the script**, not a manifest. Existing manifests are untouched. If `curl` is missing, install it with `sudo apt-get update && sudo apt-get install curl`. Then run `sudo minecraft-update init` to set up a server and create its manifest. `help`, `update`, and `init` work without a manifest.
+<details>
+<summary>Prefer a one-line installer?</summary>
 
-### Initialize a server
+```bash
+(set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/Oxymoron290/minecraft-server-updater/main/minecraft_update.py -o "$tmp"; python3 -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_bytes(), "minecraft_update.py", "exec")' "$tmp"; sudo install -d -m 755 /opt/minecraft-update; sudo install -o root -g root -m 755 "$tmp" /opt/minecraft-update/minecraft_update.py; if [ ! -e /usr/local/bin/minecraft-update ] && [ ! -L /usr/local/bin/minecraft-update ]; then sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update; elif [ "$(readlink -f /usr/local/bin/minecraft-update)" != /opt/minecraft-update/minecraft_update.py ]; then printf '%s\n' 'CLI installed, but /usr/local/bin/minecraft-update points elsewhere; inspect it before changing it.' >&2; exit 1; fi)
+```
+
+</details>
+
+This installs **only the CLI**. It does not create or overwrite a server manifest.
+
+```bash
+minecraft-update help
+sudo minecraft-update init
+```
+
+The installer downloads from `main`. Review the source before installing; for a reproducible installation, replace `main` in the URL with a specific commit SHA.
+
+## Server setup
+
+Run the interactive wizard:
 
 ```bash
 sudo minecraft-update init
 ```
 
-`init` requires an interactive terminal, root privileges, and a Debian-based host already running systemd. The installed CLI remains a single Python script; no repository clone or sample manifests are needed.
+### Choose a setup mode
 
-The wizard offers three modes:
-
-| Mode | Behavior |
+| Mode | Purpose |
 | --- | --- |
-| `fresh` | Install a bare Paper or Fabric server into a new/empty directory. Refuses an existing manifest or nonempty destination. |
-| `adopt` | Configure an existing Paper/Fabric server in place, or switch an existing Spigot server to Paper at the **same Minecraft version**. |
-| `migrate` | Copy an existing server to a separate new/empty directory (default `/opt/minecraft/server`), retaining the source. Supports Spigot-to-Paper at the same Minecraft version, too. |
+| `fresh` | Install a bare Paper or Fabric server in a new or empty directory. |
+| `adopt` | Configure an existing server in place. Also supports Spigot-to-Paper migration at the same Minecraft version. |
+| `migrate` | Copy an existing server into a separate new or empty directory, leaving the source intact. Also supports Spigot-to-Paper. |
 
-It prompts for:
+`init` asks about the server type, Minecraft version, directories, Java runtime, service account, systemd service name, and memory allocation. Fresh installs also prompt for the world name, MOTD, port, player limit, game mode, difficulty, and whitelist.
 
-- Paper or Fabric (or the existing server's current type), source/destination paths, and an existing JAR filename if adopting/migrating.
-- Minecraft release version, verified against Mojang's release metadata. For existing servers, enter the **installed version**, not a desired upgrade version. An existing updater manifest's version cannot be changed during init.
-- Java major version (default at least 25 and at least Mojang's requirement). A suitable installed Java is reused; otherwise, installing the selected Debian `openjdk-N-jre-headless` package requires permission. It does not add repositories, change Debian releases, or run a general OS upgrade. Older Minecraft/extension combinations may require a particular Java version; select it deliberately.
-- Dedicated service account (`minecraft` by default), systemd service name (`minecraft`), and heap sizes (`2G` initial; `10G` maximum for Paper, `4G` for Fabric). Leave RAM for the OS and other services.
-- For fresh installations: world folder, MOTD, port (`25565`), player limit, game mode, difficulty, and optional whitelist. Online authentication stays enabled; RCON stays disabled.
-- Explicit Minecraft EULA acceptance, separate boot-enable/start choices (both default **no**), and a final literal `INIT` confirmation.
+- Minecraft EULA acceptance and a final `INIT` confirmation are required.
+- Enabling the service at boot and starting it immediately are **separate choices**, both defaulting to **no**. An already-enabled service stays enabled.
+- Fresh installs enable online authentication, disable RCON, and start with **no plugins or mods**.
+- Java defaults to at least version 25 and at least Mojang's declared requirement. Choose a runtime compatible with your server and extensions.
+- Default heap sizes are `2G` initial and `10G` maximum for Paper, or `2G` initial and `4G` maximum for Fabric. Adjust these for your available RAM.
 
-The default layout mirrors the existing hosts:
+The wizard creates a non-login service account if needed, gives it ownership of the server directory, and generates a systemd unit using the selected Java executable. The unit runs Java directly, requests graceful shutdown, and restarts on failure. Minecraft never runs as root through the generated unit.
 
-```text
-/opt/minecraft/server/
-  server.jar -> <versioned-server>.jar
-  server.properties
-  eula.txt
-  plugins/ and plugins-disabled/    # Paper
-  mods/ and mods-disabled/          # Fabric
-/opt/minecraft/backups/init-<id>/
-/etc/minecraft-update/manifest.json
-/etc/systemd/system/minecraft.service
+### Default layout
+
+| Path | Purpose |
+| --- | --- |
+| `/opt/minecraft-update/minecraft_update.py` | Installed CLI |
+| `/usr/local/bin/minecraft-update` | CLI symlink |
+| `/etc/minecraft-update/manifest.json` | Server configuration and managed extensions |
+| `/opt/minecraft/server/` | Server JAR, worlds, and configuration |
+| `/opt/minecraft/server/plugins/` | Paper plugins |
+| `/opt/minecraft/server/mods/` | Fabric mods |
+| `/opt/minecraft/backups/init-<id>/` | Setup backup and journal |
+| `/etc/systemd/system/minecraft.service` | Generated service unit |
+
+`server.jar` is a relative symlink to a versioned JAR. Only the selected platform's extension directories are created, alongside `plugins-disabled/` or `mods-disabled/`.
+
+### Existing servers
+
+**Stop the existing service and any manually started Java instance before running `init`. Keep them stopped throughout setup.**
+
+```bash
+sudo systemctl stop minecraft
+sudo minecraft-update init
 ```
 
-The wizard creates a non-login service account if needed, gives it ownership of the server directory, and pins the generated unit to the selected Java executable. The unit runs Java directly with `nogui`, graceful SIGINT shutdown, a three-minute stop timeout, and restart-on-failure. It never runs Minecraft as root. The unit is newly generated, not a reconstruction of historical service-file contents.
+- Enter the **installed Minecraft version**, not a desired upgrade version. Init does not perform game-version upgrades or downgrades.
+- Existing worlds, server properties, operators, whitelists, RCON settings, and extension files are preserved. An existing updater manifest keeps its project IDs, holds, and other settings.
+- Same-platform adoption keeps the selected installed JAR. Spigot-to-Paper downloads a stable Paper build for the selected game version.
+- Existing services are replaced only after explicit confirmation. Masked/symlinked units and drop-in overrides require manual review first.
+- External symlinks are refused. Directory migration additionally requires relative symlinks.
+- A migrated source is **not deleted**. Never run both copies, and ensure old services cannot start the original unexpectedly.
+- Paper-to-Fabric, Fabric-to-Paper, and world dimension conversion are not supported.
 
-Fresh/Spigot-to-Paper downloads reuse the updater's release selection and verification: latest **stable** Paper build for the explicitly selected game version with published SHA-256; stable Fabric loader/installer with two matching launcher downloads and explicit approval of the displayed SHA-256. Fabric's double-download check is **not** an independent vendor signature. Same-type adoption/migration keeps the selected installed JAR rather than upgrading it. `server.jar` is normalized to an updater-compatible relative symlink.
+Without an existing manifest, active extension JARs are registered on **hold**, with project IDs left unresolved. Identify them afterward:
 
-No sample plugin/mod preset is installed. Fresh manifests start with an empty extension list. Existing properties, worlds, ops/whitelist, RCON settings, and extension files are preserved. Existing manifests keep their holds, project IDs, and tracked configuration (only `server_dir` changes on migration). Without a manifest, existing active extension JARs are registered **held** with unresolved project IDs; run `adopt` afterward to identify them, review the results, and selectively unhold.
+```bash
+sudo minecraft-update adopt
+sudo minecraft-update list
+sudo minecraft-update check
+```
 
-#### Existing-server safeguards and recovery
+Review unresolved or ambiguous results before selectively running `unhold`.
 
-- Stop the existing service and any manually started Java instance **yourself** before running init. Init refuses active services and Java processes detected using the selected directories; it never stops them for you. Keep them stopped throughout backup/setup.
-- An existing service can only be replaced after explicit confirmation. Masked/symlinked units and drop-in overrides require manual review first. Choose the actual existing service name so it cannot later start an old copy unexpectedly.
-- Before changing an existing server, init creates a **full** `server.tar.gz` backup, plus copies of any manifest and service unit, under `<destination-parent>/backups/init-<id>/`. Ensure sufficient space for both the backup and, when migrating, a second server copy. External symlinks are refused; migration additionally requires relative symlinks so they cannot point back to the source.
-- `migrate` leaves the original server directory in place. Never run both copies. Old updater journals remain in the original and the full backup; the destination starts a new updater history while retaining tracked extension versions, avoiding rollback snapshots pointing at the old location.
-- Paper/Spigot-to-Fabric, Fabric-to-Paper, world dimension conversion, game-version upgrades/downgrades, arbitrary world imports, and restoration from old archives are **not** automated.
-- Boot-enable defaults to no, but an existing enabled service remains enabled. Start defaults to no. If startup is requested, init checks that systemd reports the unit active; this is **not** a guarantee that world generation or plugin loading has finished. Review the journal.
-- Every run records `init.json` in its backup directory. Failed setup is not automatically rolled back; inspect the recorded phase and backup before retrying. Java/package/account changes may persist. Minecraft's `rollback` command handles JAR/extension transactions, **not** init. To recover, keep the service stopped and restore the server archive, original manifest, and original unit as appropriate; reload systemd after restoring a unit. Do not extract an archive over a running server.
+Init does not configure firewall rules, router forwarding, DNS, operator permissions, plugin-specific settings, RCON clients, or scheduled world backups. Non-default directories must be accessible to the service account; init does not relax permissions on personal home directories.
 
-Init does not open firewall/router ports, install RCON clients, change DNS/network settings, grant operator permissions, configure plugin-specific settings, or schedule world backups. Review those separately. A non-default directory must be traversable by the service account; init does not relax permissions on personal home directories.
+## Everyday usage
 
-After setup, for example:
+### Review and apply updates
 
 ```bash
 sudo minecraft-update list
-sudo minecraft-update adopt      # Useful for an existing server's held extensions
 sudo minecraft-update check
-sudo systemctl start minecraft  # If you chose not to start during init
+sudo minecraft-update upgrade
+```
+
+`check` includes held extensions but does not install anything. `upgrade` stages and verifies proposed downloads, backs up the old JARs and manifest/state, and requires you to type `UPGRADE` before activation.
+
+When ready, restart manually and inspect the logs:
+
+```bash
+sudo systemctl restart minecraft
 sudo journalctl -u minecraft -n 100 --no-pager
 ```
 
-For a separate manifest, place the global option before the subcommand: `sudo minecraft-update --manifest /etc/minecraft-update/another.json init`. The wizard also lets you select a separate service, directory, and port.
+Replace `minecraft` with your service name if you selected a different one. An active systemd unit does not guarantee that world generation or plugin loading has finished.
 
-### Update the updater
+### Manage plugins and mods
 
-After pushing changes to this repository's `main` branch, run on each host:
+Install by Modrinth slug, project ID, or HTTPS project URL:
+
+```bash
+sudo minecraft-update install fabric-api
+sudo minecraft-update install P7dR8mSH
+sudo minecraft-update install https://modrinth.com/mod/fabric-api
+```
+
+These are equivalent examples for a Fabric server; choose projects compatible with your platform. Required Modrinth project dependencies must be installed and tracked separately first.
+
+```bash
+sudo minecraft-update hold "Fabric API"
+sudo minecraft-update unhold "Fabric API"
+sudo minecraft-update install geyser --beta --hold
+sudo minecraft-update beta Geyser on
+```
+
+Only release builds are eligible by default. `--beta` opts a project into beta releases; `--hold` prevents future upgrades without hiding available updates. Holds apply to individual extensions, not the Paper server or Fabric loader.
+
+Disable an extension without deleting its data, then restore it when needed:
+
+```bash
+sudo minecraft-update remove "Fabric API"
+sudo minecraft-update list --all
+sudo minecraft-update enable "Fabric API"
+```
+
+Removal moves the JAR to the platform's disabled directory and unregisters it. Enabling verifies and moves an existing disabled JAR back; it does not download another copy. Removal can break dependent extensions. Restart Minecraft manually after installation, removal, enabling, or rollback.
+
+### Reconcile manually changed JARs
+
+```bash
+sudo minecraft-update adopt
+```
+
+The standalone `adopt` command identifies active JARs by their Modrinth SHA-512 hashes and reconciles stale filenames or missing project IDs in **existing manifest entries**, where a unique match is possible.
+
+It does not scan disabled directories, register arbitrary unmanaged JARs, or download, move, replace, or delete files. Unknown and ambiguous matches are reported for manual review.
+
+## Command reference
+
+| Command | Description |
+| --- | --- |
+| `init` | Interactively install, adopt, or migrate a server. |
+| `update` | Update the CLI itself from GitHub `main`. |
+| `check` | Check server and extension updates, including held extensions. |
+| `upgrade` | Stage, verify, back up, and confirm eligible updates. |
+| `list [--all]` | List active extensions; optionally include eligible disabled JARs. |
+| `adopt` | Reconcile tracked active JARs using Modrinth hashes. |
+| `install PROJECT [--beta] [--hold]` | Download and register a Modrinth plugin or mod. |
+| `add PROJECT [--beta] [--hold]` | Alias for `install`. |
+| `remove NAME` | Disable an extension while preserving its data. |
+| `enable NAME` | Restore a disabled extension. |
+| `hold NAME` / `unhold NAME` | Prevent or permit an extension's upgrades. |
+| `beta NAME on\|off` | Opt into or out of beta releases. |
+| `history` | Show JAR/extension transaction history. |
+| `rollback [TRANSACTION_ID]` | Restore a transaction; defaults to the latest completed one. |
+| `help [COMMAND]` | Show general or command-specific help. |
+
+Use names from `list` for installed extensions; quote names containing spaces. `enable` also accepts an exact disabled JAR filename.
+
+## Configuration
+
+The default manifest is `/etc/minecraft-update/manifest.json`. Place the global `--manifest` option **before** the command to select another:
+
+```bash
+sudo minecraft-update --manifest /etc/minecraft-update/another.json init
+sudo minecraft-update --manifest /etc/minecraft-update/another.json check
+```
+
+For multiple servers on one host, use distinct directories, manifests, service names, and ports.
+
+### Minimal manifests
+
+Paper:
+
+```json
+{
+  "server_dir": "/opt/minecraft/server",
+  "minecraft_version": "26.3",
+  "paper": {
+    "enabled": true,
+    "channel": "STABLE"
+  },
+  "plugins": []
+}
+```
+
+Fabric:
+
+```json
+{
+  "server_dir": "/opt/minecraft/server",
+  "minecraft_version": "26.3",
+  "fabric": {
+    "enabled": true
+  },
+  "plugins": []
+}
+```
+
+Set `minecraft_version` to your server's actual version. Include **exactly one** top-level `paper` or `fabric` object. The `plugins` list tracks extensions on both platforms.
+
+Optional Fabric `loader_version` and `installer_version` fields pin those components. Setting the selected platform's `enabled` field to `false` disables its server/loader update checks without disabling extension management.
+
+[manifest-paper.json](./manifest-paper.json) and [manifest-fabric.json](./manifest-fabric.json) are populated examples, **not universal installation presets**. Their projects, filenames, and beta settings may not match your server. Do not copy them over a live manifest.
+
+For older manifests containing the obsolete `server_type` key, back up the live file, remove that key, and retain the appropriate `paper` or `fabric` object and all extension settings.
+
+## Backups and recovery
+
+Different operations provide different recovery scopes:
+
+| Operation | Backup scope |
+| --- | --- |
+| Existing-server `init` | Full server archive, existing manifest, and existing service unit, with an `init.json` journal. |
+| JAR/extension changes | Changed JARs or reversible JAR moves, plus manifest/state snapshots and transaction journals. |
+| CLI `update` | No automatic backup; not covered by `rollback`. |
+
+**Regular JAR transactions do not back up worlds, databases, or plugin/mod data.** Maintain independent backups, especially before changing Minecraft versions or introducing major extension changes.
+
+### Roll back a JAR transaction
+
+```bash
+sudo minecraft-update history
+sudo minecraft-update rollback TRANSACTION_ID
+```
+
+Transaction backups are stored under `<server_dir>/.minecraft-update/backups/<transaction>/`. Roll back the most recent change first; avoid restoring older transactions out of order. Removed or disabled JARs must remain unmodified and in their expected locations for rollback to restore them safely.
+
+An interrupted multi-JAR update can leave a partial change. **Do not restart Minecraft.** Inspect `history` and the transaction journal, then explicitly roll back the affected `applying` transaction after review.
+
+### Recover from incomplete setup
+
+Init backups are stored under `<destination-parent>/backups/init-<id>/`. Ensure sufficient disk space for the archive and, during migration, a second server copy.
+
+Setup failures are not automatically rolled back. Inspect `init.json` and confirm which backups completed before restoring anything. Java/package/account changes may persist. Keep Minecraft stopped while restoring the server archive, original manifest, and unit. If init created a new local unit overriding a vendor unit, remove that override as part of restoring the original configuration; reload systemd afterward.
+
+Directory migration retains the original updater journals in the source and full backup. The destination starts a new updater history while retaining tracked extension versions, preventing old rollback snapshots from pointing at the source directory.
+
+Minecraft's `rollback` command does **not** undo setup or self-updates.
+
+## Updating the CLI
 
 ```bash
 sudo minecraft-update update
 ```
 
-`update` updates **this tool**; `upgrade` updates **Minecraft and its extensions**. Self-update resolves the latest `main` commit through GitHub's API, downloads the script from that exact commit over HTTPS, and syntax-checks it with the running Python interpreter before atomically replacing the installed file. It follows the CLI symlink, preserves the installed file's ownership and permissions, and leaves the current file intact if download, validation, or replacement fails. Identical content is not reinstalled. The new code runs on the next invocation.
+**`update` updates this tool; `upgrade` updates Minecraft server components and extensions.**
 
-Self-update does not change manifests, mods/plugins, worlds, or services, and does not prompt for confirmation. It requires write access to the script's directory (normally via `sudo`), trusts code published to this repository's `main` branch, and uses the public GitHub API without authentication, so API rate limits may apply. It does not create an updater backup; Minecraft's `rollback` command does not undo self-updates.
+Self-update resolves `main` to an exact GitHub commit, downloads the script over HTTPS, syntax-checks it with the running Python interpreter, and atomically replaces the installed file. It follows the CLI symlink and preserves ownership and permissions. Download or validation failures leave the installed script untouched.
 
-### Manual installation with a manifest
+There is no confirmation prompt. Self-update trusts code published to this repository's `main` branch, requires write access to the script directory, and may encounter unauthenticated GitHub API rate limits. New code takes effect on the next invocation. Manifests, worlds, extensions, and services are untouched.
 
-Copy this directory to the Linux host (e.g. `scp -r minecraft-update oxymoron@minecraft:/tmp/`). Then, on the Linux host:
+If upgrading from a version without `update`, rerun the [installer](#installation).
 
-```bash
-sudo install -d -m 755 /opt/minecraft-update /etc/minecraft-update
-sudo install -m 755 /tmp/minecraft-update/minecraft_update.py /opt/minecraft-update/minecraft_update.py
-sudo install -m 644 /tmp/minecraft-update/manifest.json /etc/minecraft-update/manifest.json
-sudo ln -s /opt/minecraft-update/minecraft_update.py /usr/local/bin/minecraft-update
-sudo minecraft-update list
-```
+## Safety and limitations
 
-If `/usr/local/bin/minecraft-update` already exists, inspect it before changing the symlink. The sample manifest assumes `server.jar` is a symlink and that the JAR filenames in the original spreadsheet actually exist under `/opt/minecraft/server/plugins`. **Run `list` and edit `installed` entries before anything else**: your live JAR filenames may differ, especially if you have already upgraded manually. The program refuses to act on a managed plugin whose listed installed JAR is absent.
+- **Explicit compatibility:** Modrinth releases must declare the configured Minecraft version and a compatible loader. Metadata checks cannot guarantee that extensions work together.
+- **Conservative selection:** Paper uses the configured build channel (`STABLE` by default). Paper-specific extension artifacts are preferred over Spigot/Bukkit alternatives. Fabric uses stable loader/installer releases unless pinned.
+- **Verified downloads:** Paper JARs use published SHA-256 checksums. Modrinth JARs use published SHA-512 or SHA-256 checksums.
+- **Fabric launcher caveat:** Fabric's generated launcher has no vendor-published checksum. It is downloaded twice, hashes are compared, and operator approval is required. This detects inconsistent transfers but is **not equivalent to an independent vendor-signed checksum**.
+- **No automatic game-version upgrades:** Normal updates retain the manifest's Minecraft version. Treat game-version changes as a separate, backed-up migration.
+- **Deliberate changes:** Install, remove, enable, and upgrade require explicit confirmations. Held extensions are checked but never upgraded.
+- **Limited automation:** No scheduled updates, restarts, firewall changes, dependency installation for extensions, or world backup scheduling.
+- **Ownership:** Root-run JAR updates can produce root-owned files. Adjust ownership if your service account must modify them.
 
-```bash
-sudo editor /etc/minecraft-update/manifest.json
-sudo minecraft-update adopt
-sudo minecraft-update help
-sudo minecraft-update help hold
-sudo minecraft-update add sodium
-sudo minecraft-update install P7dR8mSH
-sudo minecraft-update install https://modrinth.com/mod/fabric-api
-sudo minecraft-update enable LevelZ
-sudo minecraft-update add geyser --beta --hold
-sudo minecraft-update remove Sodium
-sudo minecraft-update hold ClaimsPlus
-sudo minecraft-update unhold ClaimsPlus
-sudo minecraft-update beta Geyser on
-sudo minecraft-update check
-sudo minecraft-update upgrade
-sudo minecraft-update history
-sudo minecraft-update rollback TRANSACTION_ID
-```
+## Contributing
 
-`adopt` scans **active** `mods/*.jar` (Fabric) or `plugins/*.jar` (Paper), identifies JARs using Modrinth SHA-512 hashes, and records their versions. It now also **reconciles stale filenames and missing project IDs** in existing manifest entries, only when a unique match can be established. Existing project IDs are authoritative; for entries without IDs, filename-prefix matches are tried first, followed by exact normalized Modrinth project titles. Ambiguous matches are reported and skipped. It never scans disabled folders, automatically re-registers removed extensions, downloads, replaces, moves, or deletes a JAR. Files not recognized on Modrinth remain untouched. Run `sudo minecraft-update adopt`, then `sudo minecraft-update list` and `sudo minecraft-update check` after restoring an outdated manifest.
+Bug reports and focused pull requests are welcome.
 
-`check` also queries Modrinth for plugins on **hold**. A held plugin reports whether a compatible release exists and whether the installed JAR's published hash (or a verified tracked version) matches the latest eligible release. Where the installed release is unrecognized, the report says the installed version may be untracked rather than claiming a definite upgrade. Holds **always** prevent installation, even if an update is found. `upgrade` repeats these checks but still excludes held plugins.
+- [Report an issue](https://github.com/Oxymoron290/minecraft-server-updater/issues) with your Python/Java versions, server type, Minecraft version, exact command, and relevant error output.
+- Remove passwords, tokens, player/IP information, and other sensitive data from reports. Do not upload shell histories or unredacted server configuration.
+- Keep changes compatible with Python 3.11+ and the single-script, standard-library-only installation.
+- Document behavior changes and preserve explicit confirmations, compatibility checks, and backup safeguards.
+- Discuss larger changes in an issue before implementation.
 
-### Adding and removing extensions
+### Upstream APIs
 
-`add PROJECT` accepts a Modrinth project slug or ID, resolves the most recent eligible release for the configured Minecraft version and Paper/Fabric loader, checks declared required project dependencies, downloads its JAR, verifies the published hash, and requires the literal `ADD` confirmation. It registers the new JAR in the manifest and tracked-version state. Use `--beta` to allow beta releases (e.g. Geyser), or `--hold` to register it without permitting future upgrades. Missing required dependencies must be installed separately first. It never creates or modifies mod configuration folders.
+- [PaperMC downloads service](https://docs.papermc.io/misc/downloads-service/)
+- [Fabric Meta](https://meta.fabricmc.net/)
+- [Modrinth API](https://docs.modrinth.com/api/)
 
-`remove NAME` takes the installed name shown by `list` (case-insensitive, quote spaces). It requires the literal `REMOVE` confirmation, then **moves the JAR** to `/opt/minecraft/server/mods-disabled/` on Fabric or `/opt/minecraft/server/plugins-disabled/` on Paper, and unregisters it from the manifest/state. It refuses to overwrite an existing disabled JAR. **It does not delete mod/plugin data or configuration.** The pre-change manifest/state is backed up; `rollback TRANSACTION_ID` moves the unmodified disabled JAR back into its active folder and restores tracking. If the disabled JAR is modified or moved again, rollback refuses to overwrite it. Removal can break dependent mods; verify compatibility yourself before removing a library. Restart the Minecraft service manually after add/remove/rollback.
+## License
 
-`install PROJECT` is the preferred spelling of `add`: it accepts a Modrinth project ID (such as `P7dR8mSH`), a slug (`fabric-api`), or an HTTPS project permalink (`https://modrinth.com/mod/fabric-api`). All are resolved through the Modrinth project API, and the **canonical project ID** is recorded in the manifest. Existing `add` commands remain supported. Other installation safeguards and `--beta`/`--hold` options are unchanged.
+Released under the [MIT License](./LICENSE).
 
-`list` shows active JARs by default. Run `list --all` to **also** show eligible JARs from `mods-disabled/` or `plugins-disabled/`, marked `disabled`. It uses prior removal transaction records to recover names and project IDs, and filters out old disabled versions of an already-active project. Unrecorded disabled JARs can still appear by filename. `enable NAME` accepts a disabled name or exact JAR filename, even without `--all`. It confirms an unambiguous candidate, verifies its identity with Modrinth and its previous removal hash when available, asks for literal `ENABLE`, and moves the existing JAR back into the active directory. It restores or creates the manifest and version-tracking entries without downloading another copy. It never overwrites an active JAR or installs a second version of an already-managed project. `enable` is journaled and reversible via `rollback`. Restart Minecraft manually after enabling.
-
-The `upgrade` command downloads and verifies all proposed updates **before** requesting that you type `UPGRADE`. It backs up the old JARs and manifest/state snapshots in `/opt/minecraft/server/.minecraft-update/backups/<transaction>/`. It will **not restart the server**. After upgrading, validate and restart when ready:
-
-```bash
-sudo systemctl restart minecraft
-sudo journalctl -u minecraft -n 120 --no-pager
-```
-
-Rollback restores previous JARs and the prior manifest/state (again requiring a manual restart). Use `history` to find transaction IDs. Rollback is intended for the most recent change; avoid rolling back older transactions out of order. No plugin **data** or world backup is taken. Make a proper world/database backup before introducing major plugin or Minecraft changes.
-
-## Important policies
-
-- The manifest tracks Minecraft `26.3` and only explicit Modrinth `release` builds declaring compatibility with `26.3` and Paper/Spigot/Bukkit. It intentionally does not guess compatibility from earlier MC versions.
-- When separate Paper and Spigot artifacts are published, the updater prioritizes a Paper-labeled JAR and prefers Paper releases over newer Spigot-only releases. Spigot/Bukkit remains a fallback for plugins without dedicated Paper builds.
-- ClaimsPlus and CoreProtect start `hold` because their spreadsheet entries predate your declared 26.3 target.
-- `GeyserUpdater` and `Geyser` start `hold`. Your spreadsheet calls the updater 'floodgate', but its project ID is for the Geyser updater, **not Floodgate**. To switch Geyser management to this CLI, remove the GeyserUpdater JAR, restart Minecraft, then run `sudo minecraft-update beta Geyser on`, `sudo minecraft-update unhold Geyser`, and `sudo minecraft-update adopt`. Geyser's Modrinth releases (including version ID `oZDkECAI`) are tagged **beta**, even though they declare Paper and Minecraft 26.3 support. Only Geyser is opted into betas by default in the bundled manifest.
-- Plugin dependency metadata is checked for required Modrinth projects; **plugin compatibility cannot be guaranteed from metadata alone**. Check upstream changelogs, especially for coordinated Multiverse/WorldEdit/WorldGuard upgrades.
-- The manifest lists 14 plugins by their supplied Modrinth IDs. Plugins installed on disk but not listed are left alone.
-- `check` is read-only except for creation of the updater's lock directory/file. Only the explicit `update` command updates the updater itself.
-- Running `upgrade` as root may produce root-owned JAR files; this is normally fine for read-only loading. Adjust ownership if your service account needs to manage those files.
-- This first release uses a transaction journal and backups, but a crash midway through applying multiple JARs can leave a partial update. Do not restart Minecraft after an interrupted update; inspect `history`, then rollback the `applying` transaction explicitly.
-- The updater backs up and atomically replaces JARs even if the upstream reuses the same filename (such as `Geyser-Spigot.jar`). It refuses unrelated files colliding with a *different* destination name.
-
-## API references
-
-- PaperMC: https://docs.papermc.io/misc/downloads-service/
-- Modrinth: https://docs.modrinth.com/api/operations/getprojectversions/
+This is an independent community project, not an official Minecraft product or an endorsement by Mojang, Microsoft, PaperMC, or Fabric.
